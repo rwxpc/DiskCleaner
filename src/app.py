@@ -515,7 +515,16 @@ class App:
         self._build_log_page()
 
     def _page_header(self, key):
-        """返回页面公共头部容器（标题/副标题/右侧工具），工具区由各页填充。"""
+        """返回页面公共头部容器（标题/副标题/右侧工具），工具区由各页填充。
+
+        v1.12.3：右侧工具容器拆成「顶部按钮行 + 底部范围行」两段，并令其撑满
+        头部高度（fill="y"）：按钮行贴顶、范围行贴底，范围行落在说明文字第二
+        行的水平带（红圈位置）。两行同属一个容器、fill="x" 后右边缘天然一致，
+        范围下拉再以 padx 右 4 与按钮 pack(padx=4) 对齐，故 Combobox 右边缘
+        与第一行「一键扫描」严格对齐。范围行由各页通过 pages[key]
+        ["scope_host"] 自行填充；日志页无范围下拉时该行为空，头部高度与说明
+        文字换行均零回退（左侧宽度不变，仍由按钮行决定）。
+        """
         page = self.pages[key]["frame"]
         title, subtitle, _ = PAGE_META[key]
         hdr = tk.Frame(page, bg=C["page_bg"])
@@ -524,7 +533,12 @@ class App:
         # v1.10.5：工具区先 pack，优先拿到完整请求宽度；原先「说明 460 + gap 12
         # + 工具 308 = 780」零余量，按钮字体稍放大就会挤掉最左的「取消全选」。
         right = tk.Frame(hdr, bg=C["page_bg"])
-        right.pack(side="right", anchor="n")
+        right.pack(side="right", fill="y")
+        # v1.12.3：按钮行贴顶、范围行贴底，两者同宽、右边缘一致。
+        btn_row = tk.Frame(right, bg=C["page_bg"])
+        btn_row.pack(side="top", fill="x")
+        scope_host = tk.Frame(right, bg=C["page_bg"])
+        scope_host.pack(side="bottom", fill="x")
         left.pack(side="left", anchor="n", fill="x", expand=True)
         tk.Label(left, text=title, bg=C["page_bg"], fg=C["text"],
                  font=F["title"]).pack(anchor="w")
@@ -538,7 +552,8 @@ class App:
             if int(lbl.cget("wraplength") or 0) != w:
                 lbl.configure(wraplength=w)
         left.bind("<Configure>", _fit_sub, add="+")
-        self.pages[key]["header_right"] = right
+        self.pages[key]["header_right"] = btn_row
+        self.pages[key]["scope_host"] = scope_host
         return page
 
     def _header_actions(self, key, scan_command):
@@ -685,7 +700,7 @@ class App:
     def _build_checkup(self):
         page = self.pages["checkup"]["frame"]
         self._page_header("checkup")
-        # 提示条（v1.11.0 右侧内嵌「扫描范围」下拉；v1.12.1 增「已选」统计，
+        # 提示条（v1.12.1 增「已选」统计；v1.12.3 范围下拉移到头部第二行右侧，
         # 均不新增纵向高度）
         tip = tk.Frame(page, bg=C["notice_bg"], highlightbackground=C["notice_border"],
                        highlightthickness=1)
@@ -694,11 +709,12 @@ class App:
                                     bg=C["notice_bg"], fg=C["notice_fg"],
                                     font=F["body"], anchor="w", padx=12, pady=4)
         self.checkup_tip.pack(side="left", fill="x", expand=True)
-        # v1.11.0「扫描范围」：与「扫描大文件」页同款（盘符 + 可用空间），
-        # 默认 C 盘；放进常驻提示条行，守住 580 的紧凑布局与纵向间距。
-        scope = tk.Frame(tip, bg=C["notice_bg"])
-        scope.pack(side="right", padx=(4, 8))
-        tk.Label(scope, text="扫描范围", bg=C["notice_bg"], fg=C["notice_fg"],
+        # v1.12.3「扫描范围」：只挪位置到头部第二行右侧（pages["checkup"]
+        # ["scope_host"]），右边缘与第一行「一键扫描」按钮对齐；控件本体、
+        # 选项、默认值、切换回调与扫描逻辑 100% 原样。配色随容器改为头部底色。
+        scope = tk.Frame(self.pages["checkup"]["scope_host"], bg=C["page_bg"])
+        scope.pack(side="right", padx=(4, 4))
+        tk.Label(scope, text="扫描范围", bg=C["page_bg"], fg=C["text_sub"],
                  font=F["body"]).pack(side="left", padx=(0, 4))
         drives = get_fixed_drives()
         labels, mapping = [], {}
@@ -738,7 +754,7 @@ class App:
         # v1.12.1：与其它 4 个扫描页同款的「已选 N 项 / 大小」统计。
         # 挂到 pages["checkup"]["sel_var"]，直接复用 _update_selected 联动
         # （扫描完成 / 勾选 / 全选 / 详情切换自动刷新），零逻辑改动；
-        # pack 在 scope 之后 → 扫描范围下拉仍保持最右，位置零回归。
+        # v1.12.3 起范围下拉已移到头部第二行，此处为提示条最右控件。
         sel_var = tk.StringVar(value="已选 0 项 / 0 B")
         tk.Label(tip, textvariable=sel_var, bg=C["notice_bg"],
                  fg=C["text"], font=F["body_bold"],
@@ -835,12 +851,12 @@ class App:
                           bg=C["notice_bg"], fg=C["notice_fg"],
                           font=F["body"], anchor="w", padx=12, pady=4)
         status.pack(side="left", fill="x", expand=True)
-        # v1.12.2：把各模块原有的「范围」下拉只挪位置到提示条右侧，与
-        # 「磁盘清理」scope 完全同款（notice_bg 底 / notice_fg 字 / 只读
-        # Combobox / F["body"]）。scope 先 pack -> 最右，已选标签后 pack -> 在其左。
-        # 控件本体、选项、默认值、切换回调与扫描逻辑 100% 原样，功能零改动。
-        scope = tk.Frame(statusbar, bg=C["notice_bg"])
-        scope.pack(side="right", padx=(4, 8))
+        # v1.12.3：把各模块原有的「范围」下拉只挪位置到头部第二行右侧
+        # （pages[key]["scope_host"]），与「磁盘清理」完全同款；右边缘与
+        # 第一行「一键扫描」按钮对齐。控件本体、选项、默认值、切换回调与
+        # 扫描逻辑 100% 原样，功能零改动。配色随容器改为头部底色。
+        scope = tk.Frame(self.pages[key]["scope_host"], bg=C["page_bg"])
+        scope.pack(side="right", padx=(4, 4))
         if key == "large":
             # 扫描范围：下拉菜单（盘符 + 可用空间），并保留「全部磁盘」
             drives = get_fixed_drives()
@@ -857,7 +873,7 @@ class App:
             labels.insert(0, all_label)
             mapping[all_label] = "__ALL__"
             dv = tk.StringVar(value=labels[1] if len(labels) > 1 else labels[0])
-            tk.Label(scope, text="扫描范围", bg=C["notice_bg"], fg=C["notice_fg"],
+            tk.Label(scope, text="扫描范围", bg=C["page_bg"], fg=C["text_sub"],
                      font=F["body"]).pack(side="left", padx=(0, 4))
             ttk.Combobox(scope, textvariable=dv, values=labels, state="readonly",
                          width=18, font=F["body"]).pack(side="left")
@@ -867,7 +883,7 @@ class App:
         elif key in AGE_SCOPE_KEYS:
             # 微信 / 企业微信 / WPS 三个专清共用同一套「清理范围」下拉：
             # 选项、默认值「全部」、只读样式与切换反馈完全一致。
-            tk.Label(scope, text="清理范围", bg=C["notice_bg"], fg=C["notice_fg"],
+            tk.Label(scope, text="清理范围", bg=C["page_bg"], fg=C["text_sub"],
                      font=F["body"]).pack(side="left", padx=(0, 4))
             av = tk.StringVar(value="全部")
             ttk.Combobox(scope, textvariable=av, values=list(AGE_MAP),
