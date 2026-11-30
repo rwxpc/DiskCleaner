@@ -1,14 +1,16 @@
 # -*- coding: utf-8 -*-
-"""「C盘清理」与「扫描大文件」的扫描实现。
+"""「磁盘清理」与「扫描大文件」的扫描实现。
 
-「C盘清理」逐项列出 C 盘上 14 类可清理项（系统目录与当前用户目录），
+「磁盘清理」默认扫描 C 盘时逐项列出 14 类可清理项（系统目录与当前用户目录），
 每一项自带风险等级、删除后果、建议与表格短标注，界面可逐行标注展示。
 个别只统计项（no_clean）只统计占用、不参与清理；高风险项默认不勾选，由用户自行判断。
+v1.11.0 起支持「扫描范围」：选择非 C 盘时不套用上述 C 盘专有路径，改为
+只按垃圾文件规则扫描该盘上的临时文件 / 缓存 / 日志 / 备份 / 转储等垃圾文件。
 """
 from __future__ import annotations
 import glob
 import os
-from core import ScanItem, iter_files, path_stats
+from core import ScanItem, iter_files, path_stats, is_reparse
 
 
 def _home() -> str:
@@ -364,12 +366,166 @@ def _expand(patterns) -> list[str]:
     return uniq
 
 
-def scan_junk(drives, cancel, progress=None) -> list[ScanItem]:
-    """按固定 14 类逐项统计 C 盘可清理项，每项自带风险等级与删除后果。
+def is_c_drive(drive: str) -> bool:
+    """规范化判断盘符是否为 C 盘（get_fixed_drives 返回 'C:\\' 形式）。"""
+    return drive.replace("/", "\\").rstrip("\\/").upper() == "C:"
 
-    drives 参数保留以兼容调用方（C盘清理入口与 /scan 报告）；这些类别路径
-    固定位于 C 盘系统目录与当前用户目录，与所选磁盘无关。
+
+# ---------------------------------------------------------------------------
+# v1.11.0「扫描范围」：选择非 C 盘时的垃圾文件扫描规则。
+# 14 类清理项全部是 C 盘专有路径（C:\Windows\...、%LOCALAPPDATA%、浏览器缓存
+# 等），把它们照搬到 D/E 盘没有意义；因此非 C 盘改为只按文件类型识别散落在
+# 该盘上的垃圾文件，逐类汇总、精确到文件、一律送回收站（可恢复）。
+# 与 C 盘 14 类共用 ScanItem 结构，表格 / 风险三色 / 详情面板 / 清理链路零改动。
+# ---------------------------------------------------------------------------
+JUNK_FILE_RULES = [
+    dict(
+        name="临时文件", exts={".tmp", ".temp", ".~tmp"}, names=set(),
+        prefixes=("~$",), risk="低风险", checked=True,
+        note="程序运行时产生的临时文件（*.tmp / *.temp / ~$ 开头的 Office 临时文件）",
+        consequence="仅删除临时残留文件，不影响任何文档与已安装程序；正在被占用的文件会跳过或安排重启后清理。",
+        advice="低风险，可放心清理。",
+        short="仅删临时残留，可放心删",
+    ),
+    dict(
+        name="崩溃转储文件", exts={".dmp", ".mdmp"}, names=set(), prefixes=(),
+        risk="低风险", checked=True,
+        note="程序或系统崩溃时生成的内存转储文件（*.dmp / *.mdmp），常达数百 MB",
+        consequence="只删除历史崩溃转储，不影响系统运行；日后排查蓝屏或软件崩溃时会缺少诊断记录。",
+        advice="可放心清理；若正在排查崩溃原因，建议先保留。",
+        short="只删崩溃转储，无系统影响",
+    ),
+    dict(
+        name="缩略图与图标缓存", exts=set(),
+        names={"thumbs.db", "ehthumbs.db", "ehthumbs_vista.db", "iconcache.db"},
+        prefixes=(), risk="低风险", checked=True,
+        note="资源管理器生成的缩略图 / 图标缓存数据库（Thumbs.db、ehthumbs.db 等）",
+        consequence="删除后首次打开含图片的文件夹会重新生成预览，略慢；不会改动或删除任何原始文件。",
+        advice="可放心清理，系统会自动重建。",
+        short="缩略图重建，原文件不动",
+    ),
+    dict(
+        name="未完成的下载残留", exts={".crdownload", ".part", ".partial", ".download"},
+        names=set(), prefixes=(), risk="低风险", checked=True,
+        note="浏览器 / 下载工具未下载完成的分片文件（*.crdownload / *.part / *.partial）",
+        consequence="只删除未完成的下载分片，不影响已下载完成的文件；若某个下载仍在进行，请不要勾选。",
+        advice="低风险；如正在下载大文件，建议等下载完成后再清理。",
+        short="仅删未完成下载分片",
+    ),
+    dict(
+        name="备份与旧版本文件", exts={".bak", ".old", ".backup", ".orig"},
+        names=set(), prefixes=(), risk="中风险", checked=False,
+        note="软件升级或编辑时留下的备份 / 旧版本文件（*.bak / *.old / *.backup）",
+        consequence="这类文件可能是可回退的唯一旧版本，删除后需从回收站还原；不影响当前正在使用的文件。",
+        advice="中风险：默认不勾选，请逐项确认后再决定。",
+        short="可能是唯一备份，需确认",
+    ),
+    dict(
+        name="日志文件", exts={".log"}, names=set(), prefixes=(),
+        risk="中风险", checked=False,
+        note="程序与系统运行日志（*.log）",
+        consequence="删除后排查软件故障时会缺少历史记录；不影响程序当前运行，可从回收站还原。",
+        advice="中风险：默认不勾选，正在排查问题时建议保留。",
+        short="仅删历史日志，排查需保留",
+    ),
+]
+
+# 非 C 盘遍历时跳过的目录名（小写）：避免扫进另一套 Windows / 程序安装、
+# 回收站 / 系统卷信息，以及版本控制 / 依赖目录。只作用于本扫描函数，
+# 不写入 core.iter_files / should_skip，不影响其他模块。
+JUNK_SCAN_SKIP_DIRS = {
+    "windows", "program files", "program files (x86)", "programdata",
+    "$recycle.bin", "system volume information", "$windows.~bt", "$windows.~ws",
+    "boot", "efi", "recovery", "perflogs", "msocache", "system32", "syswow64",
+    "node_modules", ".git", ".svn", ".hg", "__pycache__",
+}
+
+
+def _junk_rule_for(filename: str):
+    """按文件名 / 扩展名匹配垃圾文件规则，未命中返回 None。"""
+    low = filename.lower()
+    _, ext = os.path.splitext(low)
+    for rule in JUNK_FILE_RULES:
+        if ext in rule["exts"] or low in rule["names"]:
+            return rule
+        if any(low.startswith(p) for p in rule["prefixes"]):
+            return rule
+    return None
+
+
+def scan_junk_files(drive, cancel, progress=None) -> list[ScanItem]:
+    """扫描单个非 C 盘上的垃圾文件，按 JUNK_FILE_RULES 逐类汇总为 ScanItem。
+
+    v1.11.0：只按文件名 / 扩展名模式识别垃圾文件，不套用 C 盘那 14 类系统
+    专有路径；遍历时剪枝系统 / 程序 / 回收站目录，跳过重解析点与内核独占
+    文件。清理目标一律是精确文件路径（files），绝不整目录删除，与
+    「所见即所删」「混合目录防误删」约定一致。
     """
+    buckets = {
+        r["name"]: {"rule": r, "size": 0, "count": 0, "files": [], "roots": set()}
+        for r in JUNK_FILE_RULES
+    }
+    for root, dirs, files in os.walk(drive, topdown=True, followlinks=False):
+        if cancel():
+            break
+        dirs[:] = [
+            d for d in dirs
+            if d.lower() not in JUNK_SCAN_SKIP_DIRS
+            and not is_reparse(os.path.join(root, d))
+        ]
+        for fn in files:
+            if cancel():
+                break
+            if fn.lower() in SKIP_LARGE_FILE_NAMES:
+                continue
+            rule = _junk_rule_for(fn)
+            if rule is None:
+                continue
+            fp = os.path.join(root, fn)
+            try:
+                if is_reparse(fp):
+                    continue
+                size = os.path.getsize(fp)
+            except OSError:
+                continue
+            b = buckets[rule["name"]]
+            b["size"] += size
+            b["count"] += 1
+            b["files"].append(fp)
+            b["roots"].add(root)
+            if progress and b["count"] % 200 == 0:
+                progress(f"正在查找：{rule['name']}（{b['count']} 个文件）")
+    items: list[ScanItem] = []
+    for r in JUNK_FILE_RULES:
+        if progress:
+            progress(f"正在统计：{r['name']}")
+        b = buckets[r["name"]]
+        if not b["count"]:
+            continue
+        items.append(ScanItem(
+            path=drive, name=r["name"], category="垃圾文件",
+            size=b["size"], file_count=b["count"],
+            default_checked=r["checked"], note=r["note"],
+            files=b["files"], risk=r["risk"], no_clean=False,
+            consequence=r["consequence"], advice=r["advice"],
+            consequence_short=r["short"],
+            roots=sorted(b["roots"])[:8],
+        ))
+    return items
+
+
+def scan_junk(drives, cancel, progress=None) -> list[ScanItem]:
+    """按所选「扫描范围」扫描：C 盘走 14 类原逻辑，非 C 盘只扫垃圾文件。
+
+    drives[0] 为当前选中的盘符。v1.11.0：C 盘（默认）时行为与之前完全一致，
+    这 14 类路径固定位于 C 盘系统目录与当前用户目录，与所选磁盘无关；
+    选择其他非 C 盘时，这些系统专有路径在目标盘上并不存在，改由
+    scan_junk_files() 按垃圾文件规则扫描该盘，避免列出无意义的空类别。
+    /scan 报告调用方显式传 ['C:\\']，保持历史行为不变。
+    """
+    target = (drives or ["C:\\"])[0]
+    if not is_c_drive(target):
+        return scan_junk_files(target, cancel, progress)
     items: list[ScanItem] = []
     for cat in JUNK_CATEGORIES:
         if cancel():

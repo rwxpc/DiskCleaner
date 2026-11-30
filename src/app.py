@@ -38,7 +38,7 @@ WPS_TRANSFER_DIR = r"D:\wps转存"  # WPS 文档默认转存位置
 
 # 导航项：key, 标签, 图标
 NAV = [
-    ("checkup", "C盘清理", NAV_ICONS["checkup"]),
+    ("checkup", "磁盘清理", NAV_ICONS["checkup"]),
     ("wechat", "微信专清", NAV_ICONS["wechat"]),
     ("wxwork", "企业微信专清", NAV_ICONS["wxwork"]),
     ("wps", "WPS缓存专清", NAV_ICONS["wps"]),
@@ -47,7 +47,7 @@ NAV = [
 ]
 
 PAGE_META = {
-    "checkup": ("C盘清理", "扫描C盘中14类临时、缓存、残留等文件，清理后可在回收站中恢复，如文件无法放入回收站可直接删除。",
+    "checkup": ("磁盘清理", "扫描C盘中14类临时、缓存、残留等文件，清理后可在回收站中恢复，如文件无法放入回收站可直接删除。",
                 "仅列出扫描到内容的类别；每项标注风险等级与删除后果。Windows.old 等高风险项默认不勾选。"),
     "wechat": ("微信专清", "扫描磁盘中微信下载的7类临时、缓存等文件，可选择扫描的时间范围，清理后可在回收站中恢复，聊天记录只统计不清理。", ""),
     "wxwork": ("企业微信专清", "扫描磁盘中企业微信下载的7类临时、缓存等文件，可选择扫描的时间范围，清理后可在回收站中恢复，聊天记录只统计不清理。", ""),
@@ -419,7 +419,9 @@ def headless_scan():
         sections.append(run(title, fn))
     say("正在扫描：全盘垃圾（可能较慢）...")
     try:
-        junk = disktools.scan_junk(drives, cancel)
+        # v1.11.0：/scan 报告保持 C 盘 14 类历史行为（scan_junk 现在按
+        # drives[0] 分流，非 C 盘改扫垃圾文件），显式传 C 盘避免误分流。
+        junk = disktools.scan_junk(["C:\\"], cancel)
     except Exception:
         junk = []
     sections.append(("全盘垃圾扫描", junk))
@@ -456,6 +458,9 @@ class App:
         root.title(f"{APP_NAME} v{VERSION} — 磁盘清理助手")
         root.geometry("1040x580")
         root.minsize(1000, 520)
+        # v1.11.0：窗口完全固定 —— 禁用拖拽缩放与标题栏最大化，
+        # 保证 1040x580 的紧凑布局与所有几何防裁切结果始终成立。
+        root.resizable(False, False)
         ico = resource_path("app.ico")
         if os.path.exists(ico):
             try:
@@ -502,9 +507,9 @@ class App:
         for key, *_ in NAV:
             frame = tk.Frame(self.content, bg=C["page_bg"])
             self.pages[key] = dict(frame=frame, built=False)
-        # C盘清理页
+        # 磁盘清理页
         self._build_checkup()
-        # 功能页（全盘扫描已整合进C盘清理，不再单独建页）
+        # 功能页（全盘扫描已整合进磁盘清理，不再单独建页）
         for key in ("wechat", "wxwork", "wps", "large"):
             self._build_scan_page(key)
         self._build_log_page()
@@ -537,7 +542,7 @@ class App:
         return page
 
     def _header_actions(self, key, scan_command):
-        """统一页面头部右侧工具栏（与「C盘清理」完全一致）。
+        """统一页面头部右侧工具栏（与「磁盘清理」完全一致）。
 
         从左到右：取消全选 / 全选 / 清理选中项(红) / 一键扫描(蓝)。
         使用相同字体、配色、内边距与 pack 间距，保证各页布局层级一致。
@@ -680,16 +685,55 @@ class App:
     def _build_checkup(self):
         page = self.pages["checkup"]["frame"]
         self._page_header("checkup")
-        # 提示条
+        # 提示条（v1.11.0：右侧内嵌「扫描范围」下拉，不新增纵向高度）
         tip = tk.Frame(page, bg=C["notice_bg"], highlightbackground=C["notice_border"],
                        highlightthickness=1)
         tip.pack(fill="x", padx=16, pady=(0, 6))
-        self.checkup_tip = tk.Label(tip, text="点击右上角「一键扫描」开始全盘扫描…",
+        self.checkup_tip = tk.Label(tip, text="点击右上角「一键扫描」开始扫描所选磁盘…",
                                     bg=C["notice_bg"], fg=C["notice_fg"],
                                     font=F["body"], anchor="w", padx=12, pady=4)
-        self.checkup_tip.pack(fill="x")
-        # v1.5.1：14 类均为 C 盘固定路径，原「扫描磁盘」勾选栏已移除。
-        # _selected_drives("checkup") 固定返回 ["C:"]，供扫描弹窗标题与进度文案使用。
+        self.checkup_tip.pack(side="left", fill="x", expand=True)
+        # v1.11.0「扫描范围」：与「扫描大文件」页同款（盘符 + 可用空间），
+        # 默认 C 盘；放进常驻提示条行，守住 580 的紧凑布局与纵向间距。
+        scope = tk.Frame(tip, bg=C["notice_bg"])
+        scope.pack(side="right", padx=(4, 8))
+        tk.Label(scope, text="扫描范围", bg=C["notice_bg"], fg=C["notice_fg"],
+                 font=F["body"]).pack(side="left", padx=(0, 4))
+        drives = get_fixed_drives()
+        labels, mapping = [], {}
+        for d in drives:
+            try:
+                free = shutil.disk_usage(d).free / (1024 ** 3)
+                label = "%s  可用 %.1f GB" % (d.rstrip("\\/"), free)
+            except Exception:
+                label = d.rstrip("\\/")
+            labels.append(label)
+            mapping[label] = d
+        default = next((l for l in labels if disktools.is_c_drive(mapping[l])),
+                       labels[0] if labels else "C:")
+        dv = tk.StringVar(value=default)
+        ttk.Combobox(scope, textvariable=dv, values=labels, state="readonly",
+                     width=18, font=F["body"]).pack(side="left")
+        self.pages["checkup"]["drive_var"] = dv
+        self.pages["checkup"]["drive_labels"] = mapping
+        self.pages["checkup"]["all_drives"] = drives
+        self.pages["checkup"]["junk_rules_count"] = len(disktools.JUNK_FILE_RULES)
+        # 切换范围后自动重新扫描（与三个专清的「清理范围」交互一致）：
+        # 扫描中先取消，由 _poll_checkup 的 done/error 补扫。
+        def _on_scope_change(*_args, var=dv, mp=mapping):
+            d = mp.get(var.get(), "C:\\")
+            what = "C 盘 14 类可清理项" if disktools.is_c_drive(d) else "该盘垃圾文件"
+            try:
+                self.log(f"磁盘清理：扫描范围切换为「{var.get()}」（{what}），按该范围重新扫描")
+                pg = self.pages["checkup"]
+                if pg.get("scanning"):
+                    pg["cancel"].set()
+                    pg["pending_rescan"] = True
+                else:
+                    self.start_checkup()
+            except Exception:
+                pass
+        dv.trace_add("write", _on_scope_change)
         # 统计卡片
         stats = tk.Frame(page, bg=C["page_bg"])
         stats.pack(fill="x", padx=16, pady=(0, 6))
@@ -708,7 +752,7 @@ class App:
                                   [("0 B", "0 项")] * 4, card_w=STAT_CARD_W)
         for card in self.stat_cards.values():
             card.set_value("0 B", "0 项", init_font)
-        # C盘清理表格区 + 项目详情面板（与其他功能页完全一致）
+        # 磁盘清理表格区 + 项目详情面板（与其他功能页完全一致）
         work = tk.Frame(page, bg=C["page_bg"])
         work.pack(fill="both", expand=True, padx=16, pady=(0, 8))
         d = self._make_detail_panel(work, "checkup")  # 详情先占位，避免被表格挤掉
@@ -997,7 +1041,9 @@ class App:
     def _scan_title(self, key):
         if key == "checkup":
             drives = self._selected_drives("checkup")
-            return f"正在扫描 {drives[0] if len(drives) == 1 else '全部磁盘'}"
+            d = drives[0] if len(drives) == 1 else "全部磁盘"
+            what = "14 类可清理项" if disktools.is_c_drive(d) else "垃圾文件"
+            return f"正在扫描 {d} · {what}"
         if key == "large":
             drives = self._selected_drives("large")
             return f"正在扫描 {drives[0] if len(drives) == 1 else '所选磁盘'}"
@@ -1039,7 +1085,7 @@ class App:
         threading.Thread(target=self._worker, args=(key,), daemon=True).start()
 
     def start_checkup(self):
-        """一键全盘扫描 14 类垃圾，汇总到C盘清理表格（不含其他专清模块）。"""
+        """按所选「扫描范围」扫描并汇总到磁盘清理表格（不含其他专清模块）。"""
         pg = self.pages["checkup"]
         if pg.get("scanning"):
             return  # 已有扫描线程在跑，避免重复启动线程与多个进度弹窗
@@ -1053,18 +1099,26 @@ class App:
         if ov:
             ov.delete("all")
             ov.place_forget()
-        self.checkup_tip.configure(text="正在全盘扫描 14 类垃圾，请稍候…", fg=C["warning"])
-        # 主线程先读取 Tk 变量
+        # 主线程先读取 Tk 变量，固化本次扫描范围（所见即所删）
         pg["selected_drives"] = self._selected_drives("checkup")
+        scan_scope = pg["selected_drives"][0]
+        is_c = disktools.is_c_drive(scan_scope)
+        pg["scan_scope"] = scan_scope
+        self.checkup_tip.configure(
+            text=(f"正在扫描 {scan_scope} 的 14 类可清理项，请稍候…" if is_c
+                  else f"正在扫描 {scan_scope} 上的垃圾文件，请稍候…"),
+            fg=C["warning"])
+        total = self.SCAN_TOTAL["checkup"] if is_c else pg.get("junk_rules_count", 6)
         dlg = ScanProgressDialog(
-            self.root, self._scan_title("checkup"), self.SCAN_TOTAL["checkup"],
+            self.root, self._scan_title("checkup"), total,
             cancel_callback=lambda: pg["cancel"].set())
         pg["scan_dialog"] = dlg
-        self.log("C盘清理：开始全盘扫描（14 类垃圾）")
+        self.log(f"磁盘清理：开始扫描（{scan_scope}，"
+                 f"{'14 类可清理项' if is_c else '垃圾文件'}）")
         threading.Thread(target=self._checkup_worker, daemon=True).start()
 
     def _checkup_worker(self):
-        """仅扫描图2列出的 14 类垃圾；不触碰微信/企业微信/WPS/扫描大文件等专清模块。"""
+        """按所选范围扫描：C 盘 14 类垃圾 / 非 C 盘垃圾文件；不触碰其他专清模块。"""
         pg = self.pages["checkup"]
         cancel = lambda: pg["cancel"].is_set()
 
@@ -1075,12 +1129,15 @@ class App:
                 dlg.report(msg, step=msg.startswith("正在统计："))
 
         all_items = []
-        drives = pg.get("selected_drives") or get_fixed_drives()
+        drives = pg.get("selected_drives") or ["C:\\"]
+        scan_scope = drives[0]
+        is_c = disktools.is_c_drive(scan_scope)
         try:
-            report("正在扫描 C 盘 14 类可清理项…")
+            report(f"正在扫描 {scan_scope} 的 14 类可清理项…" if is_c
+                   else f"正在扫描 {scan_scope} 上的垃圾文件…")
             all_items = disktools.scan_junk(drives, cancel, report)
         except Exception as exc:
-            pg["queue"].put(("error", f"全盘垃圾: {exc}"))
+            pg["queue"].put(("error", f"磁盘清理: {exc}"))
         pg["queue"].put(("done", all_items))
 
     def _worker(self, key):
@@ -1173,15 +1230,22 @@ class App:
             self._close_scan_dialog("checkup")
             self._fill_tree("checkup", payload)
             total = sum(i.size for i in payload)
+            scan_scope = pg.get("scan_scope", "C:\\")
+            what = "14 类可清理项" if disktools.is_c_drive(scan_scope) else "垃圾文件"
             self.checkup_tip.configure(
-                text=f"✓ 扫描完成：发现 {len(payload)} 类可清理垃圾，合计 {human_size(total)}",
+                text=f"✓ 扫描完成（{scan_scope} {what}）：{len(payload)} 类，合计 {human_size(total)}",
                 fg=C["success"])
             self._update_stats(payload)
-            self.log(f"C盘清理：扫描完成，{len(payload)} 类，合计 {human_size(total)}")
+            self.log(f"磁盘清理：扫描完成（{scan_scope} {what}），{len(payload)} 类，"
+                     f"合计 {human_size(total)}")
+            if pg.pop("pending_rescan", False):
+                self.start_checkup()
         elif kind == "error":
             pg["scanning"] = False
             self._close_scan_dialog("checkup")
             self.checkup_tip.configure(text=f"扫描出错：{payload}", fg=C["danger"])
+            if pg.pop("pending_rescan", False):
+                self.start_checkup()
 
     def _update_stats(self, items):
         risk = {"低风险": [], "中风险": [], "高风险": []}
@@ -1233,7 +1297,7 @@ class App:
             pg["checked"][iid] = it.default_checked
         # 风险等级 tag：保留作数据标注（其他页面沿用）。
         # 注意：Tk 8.6.9 的 ttk.Treeview 不渲染 tag 的 foreground/background，
-        # C盘清理页的彩色文字由 _redraw_risk_overlay 的 Canvas 覆盖层绘制。
+        # 磁盘清理页的彩色文字由 _redraw_risk_overlay 的 Canvas 覆盖层绘制。
         for level, fg, bg in (("低风险", C["success"], C["low_bg"]),
                               ("中风险", C["warning"], C["mid_bg"]),
                               ("高风险", C["danger"], C["high_bg"])):
@@ -1596,8 +1660,14 @@ class App:
     def _selected_drives(self, key):
         pg = self.pages[key]
         if key == "checkup":
-            # v1.5.1：勾选栏已移除，14 类均为 C 盘固定路径，固定返回 C:。
-            return ["C:"]
+            # v1.11.0：从「扫描范围」下拉读取当前盘符；默认 C 盘走 14 类，
+            # 非 C 盘由 scan_junk 分流为垃圾文件扫描。未构建下拉时回退 C 盘。
+            pg = self.pages[key]
+            if "drive_labels" in pg:
+                d = pg["drive_labels"].get(pg["drive_var"].get())
+                if d:
+                    return [d]
+            return ["C:\\"]
         if key == "large" and "drive_labels" in pg:
             d = pg["drive_labels"].get(pg["drive_var"].get())
             if d == "__ALL__":
@@ -1739,7 +1809,7 @@ class App:
                                    "确定清理吗？"):
             return
 
-        if key == "wps":  # C盘清理 14 类中无 WPS 项，原后半条件为死代码
+        if key == "wps":  # 磁盘清理 14 类中无 WPS 项，原后半条件为死代码
             docs = []
             for it in chosen:
                 # v1.10.1：按时间筛选时 it.files 已是范围内精确文件列表，
@@ -1779,7 +1849,7 @@ class App:
                  (f" · {scope_hint}" if key in AGE_SCOPE_KEYS else ""))
 
         # 大文件页可能是用户重要数据，不启用「重启后删除」；
-        # 临时/缓存类（C盘清理、微信、企业微信、WPS）才对被占用项登记重启清理。
+        # 临时/缓存类（磁盘清理、微信、企业微信、WPS）才对被占用项登记重启清理。
         reboot_ok = key != "large"
 
         def on_finish(ok_count, failed, reboot_count=0):
