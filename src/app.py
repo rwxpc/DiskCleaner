@@ -685,7 +685,8 @@ class App:
     def _build_checkup(self):
         page = self.pages["checkup"]["frame"]
         self._page_header("checkup")
-        # 提示条（v1.11.0：右侧内嵌「扫描范围」下拉，不新增纵向高度）
+        # 提示条（v1.11.0 右侧内嵌「扫描范围」下拉；v1.12.1 增「已选」统计，
+        # 均不新增纵向高度）
         tip = tk.Frame(page, bg=C["notice_bg"], highlightbackground=C["notice_border"],
                        highlightthickness=1)
         tip.pack(fill="x", padx=16, pady=(0, 6))
@@ -734,6 +735,15 @@ class App:
             except Exception:
                 pass
         dv.trace_add("write", _on_scope_change)
+        # v1.12.1：与其它 4 个扫描页同款的「已选 N 项 / 大小」统计。
+        # 挂到 pages["checkup"]["sel_var"]，直接复用 _update_selected 联动
+        # （扫描完成 / 勾选 / 全选 / 详情切换自动刷新），零逻辑改动；
+        # pack 在 scope 之后 → 扫描范围下拉仍保持最右，位置零回归。
+        sel_var = tk.StringVar(value="已选 0 项 / 0 B")
+        tk.Label(tip, textvariable=sel_var, bg=C["notice_bg"],
+                 fg=C["text"], font=F["body_bold"],
+                 pady=4).pack(side="right", padx=(4, 12))
+        self.pages["checkup"]["sel_var"] = sel_var
         # 统计卡片
         stats = tk.Frame(page, bg=C["page_bg"])
         stats.pack(fill="x", padx=16, pady=(0, 6))
