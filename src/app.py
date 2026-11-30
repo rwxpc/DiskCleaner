@@ -862,15 +862,21 @@ class App:
                     pass
             av.trace_add("write", _on_age_change)
 
-        # 状态提示 + 已选（操作按钮已统一放到页面头部）
-        statusbar = tk.Frame(page, bg=C["page_bg"])
+        # 扫描完成提示条（v1.12.0）：与「磁盘清理」的 checkup_tip 完全同款 ——
+        # notice_bg 中性底 + 1px hairline 描边 + body 字号 + 左侧提示 / 右侧已选。
+        # 复用原状态栏所在行与 pady，不新增纵向高度、不动任何既有间距。
+        statusbar = tk.Frame(page, bg=C["notice_bg"],
+                             highlightbackground=C["notice_border"],
+                             highlightthickness=1)
         statusbar.pack(fill="x", padx=16, pady=(0, 3))
-        status = tk.Label(statusbar, text="等待扫描…", bg=C["page_bg"],
-                          fg=C["text_sub"], font=F["small"], anchor="w")
-        status.pack(side="left")
+        status = tk.Label(statusbar, text="点击右上角「一键扫描」开始扫描…",
+                          bg=C["notice_bg"], fg=C["notice_fg"],
+                          font=F["body"], anchor="w", padx=12, pady=4)
+        status.pack(side="left", fill="x", expand=True)
         sel_var = tk.StringVar(value="已选 0 项 / 0 B")
-        tk.Label(statusbar, textvariable=sel_var, bg=C["page_bg"], fg=C["text"],
-                 font=F["body_bold"]).pack(side="left", padx=12)
+        tk.Label(statusbar, textvariable=sel_var, bg=C["notice_bg"],
+                 fg=C["text"], font=F["body_bold"],
+                 pady=4).pack(side="right", padx=(4, 12))
 
         # 表格 + 详情面板
         work = tk.Frame(page, bg=C["page_bg"])
@@ -1038,6 +1044,25 @@ class App:
         "checkup": 14, "wechat": 8, "wxwork": 8, "wps": 8, "large": 4,
     }
 
+    def _scan_target_text(self, key):
+        """扫描完成提示括号内「范围 + 内容」的简短描述（与磁盘清理同构）。
+
+        v1.12.0：五个扫描模块共用同一条「✓ 扫描完成（…）」文案，括号内
+        只放本次扫描真正生效的范围，避免各页自行拼装造成措辞不一致。
+        """
+        pg = self.pages[key]
+        if key == "large":
+            drives = pg.get("selected_drives") or []
+            d = drives[0].rstrip("\\/") if len(drives) == 1 else "全部磁盘"
+            sv = pg.get("size_var")
+            size = sv.get() if sv else "4G以上"
+            return f"{d} · {size} 大文件"
+        base = {"wechat": "所有磁盘 · 微信文件",
+                "wxwork": "所有磁盘 · 企业微信文件",
+                "wps": "WPS 缓存"}.get(key, PAGE_META[key][0])
+        label = pg.get("scan_label", "全部")
+        return f"{base} · {label}" if label != "全部" else base
+
     def _scan_title(self, key):
         if key == "checkup":
             drives = self._selected_drives("checkup")
@@ -1065,7 +1090,9 @@ class App:
             pg["tree"].delete(iid)
         pg["items"].clear()
         pg["checked"].clear()
-        pg["status"].configure(text="正在扫描…")
+        pg["status"].configure(
+            text=f"正在扫描 {PAGE_META[key][0]}，请稍候…",
+            fg=C["warning"])
         # 主线程先读取 Tk 变量，避免后台线程访问导致 RuntimeError
         if key == "large":
             pg["selected_drives"] = self._selected_drives(key)
@@ -1178,11 +1205,10 @@ class App:
                     pg["scanning"] = False
                     self._close_scan_dialog(key)
                     self._fill_tree(key, payload)
-                    scope = (f" · 清理范围：{pg.get('scan_label', '全部')}"
-                             if key in AGE_SCOPE_KEYS else "")
-                    pg["status"].configure(text=f"扫描完成：{len(payload)} 项{scope}")
-                    self.log(f"{PAGE_META[key][0]}：扫描完成，{len(payload)} 项{scope}")
-                    # v1.6.0：把跨磁盘找到的全部数据目录逐条写入日志与状态栏
+                    total = sum(getattr(i, "size", 0) for i in payload)
+                    desc = self._scan_target_text(key)
+                    # v1.6.0：跨磁盘找到的全部数据目录逐条写入日志；
+                    # 提示条只保留简短计数，与磁盘清理共用同一行宽。
                     if key in ("wechat", "wxwork"):
                         roots, info, seen_roots = [], "", set()
                         for it in payload:
@@ -1193,9 +1219,7 @@ class App:
                                     roots.append(r)
                         if roots:
                             letters = " ".join(sorted({r[:2].upper() for r in roots}))
-                            pg["status"].configure(
-                                text=f"扫描完成：{len(payload)} 项 · "
-                                     f"找到 {len(roots)} 个数据目录（{letters}）{scope}")
+                            desc += f" · {len(roots)} 个数据目录（{letters}）"
                             self.log(f"{PAGE_META[key][0]}：共找到 {len(roots)} 个数据目录：")
                             for r in roots:
                                 self.log(f"    {r}")
@@ -1203,14 +1227,23 @@ class App:
                             self.log(f"{PAGE_META[key][0]}：未找到数据目录")
                         if info:
                             self.log(info)
+                    # v1.12.0：与 checkup_tip 完全同款的完成提示 ——
+                    # ✓ + 范围 + 项数 + 合计大小，成功色文字。
+                    pg["status"].configure(
+                        text=(f"✓ 扫描完成（{desc}）：{len(payload)} 项，"
+                              f"合计 {human_size(total)}"),
+                        fg=C["success"])
+                    self.log(f"{PAGE_META[key][0]}：扫描完成（{desc}），"
+                             f"{len(payload)} 项，合计 {human_size(total)}")
                     if pg.pop("pending_rescan", False):
                         # 扫描途中切换了「清理范围」：按新范围补扫一次
                         self.start_scan(key)
                 elif kind == "error":
                     pg["scanning"] = False
                     self._close_scan_dialog(key)
-                    pg["status"].configure(text=f"扫描失败：{payload}")
-                    self.log(f"{PAGE_META[key][0]}：扫描失败 {payload}")
+                    pg["status"].configure(text=f"扫描出错：{payload}",
+                                           fg=C["danger"])
+                    self.log(f"{PAGE_META[key][0]}：扫描出错 {payload}")
                     if pg.pop("pending_rescan", False):
                         self.start_scan(key)
         self.root.after(120, self._poll)
