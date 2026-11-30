@@ -809,9 +809,38 @@ class App:
         # 所有功能页（含「扫描大文件」）沿用完全一致的头部按钮组
         self._header_actions(key, lambda: self.start_scan(key))
 
-        # 工具栏（磁盘/大小/时间范围等筛选项）
-        bar = tk.Frame(page, bg=C["page_bg"])
-        bar.pack(fill="x", padx=16, pady=(0, 5))
+        # 工具栏（v1.12.2）：范围类下拉已统一移入下方常驻提示条右侧的 scope 区，
+        # 这里只保留与「范围」无关的筛选项 —— 「扫描大文件」的「文件大小」阈值。
+        if key == "large":
+            bar = tk.Frame(page, bg=C["page_bg"])
+            bar.pack(fill="x", padx=16, pady=(0, 5))
+            # 文件大小：下拉菜单式，6 档固定阈值（选项 / 默认值 / 变量名原样）
+            # 扫描动作统一由头部「一键扫描」发起；筛选栏只保留这一个下拉，
+            # 不再放置与头部重复的「扫描大文件」「暂停」按钮。
+            tk.Label(bar, text="文件大小", bg=C["page_bg"], fg=C["text_sub"],
+                     font=F["body"]).pack(side="left", padx=(0, 4))
+            sv = tk.StringVar(value="4G以上")
+            ttk.Combobox(bar, textvariable=sv, values=SIZE_CHOICES,
+                         state="readonly", width=10, font=F["body"]).pack(side="left")
+            self.pages[key]["size_var"] = sv
+
+        # 扫描完成提示条（v1.12.0）：与「磁盘清理」的 checkup_tip 完全同款 ——
+        # notice_bg 中性底 + 1px hairline 描边 + body 字号 + 左侧提示 / 右侧已选。
+        # 复用原状态栏所在行与 pady，不新增纵向高度、不动任何既有间距。
+        statusbar = tk.Frame(page, bg=C["notice_bg"],
+                             highlightbackground=C["notice_border"],
+                             highlightthickness=1)
+        statusbar.pack(fill="x", padx=16, pady=(0, 3))
+        status = tk.Label(statusbar, text="点击右上角「一键扫描」开始扫描…",
+                          bg=C["notice_bg"], fg=C["notice_fg"],
+                          font=F["body"], anchor="w", padx=12, pady=4)
+        status.pack(side="left", fill="x", expand=True)
+        # v1.12.2：把各模块原有的「范围」下拉只挪位置到提示条右侧，与
+        # 「磁盘清理」scope 完全同款（notice_bg 底 / notice_fg 字 / 只读
+        # Combobox / F["body"]）。scope 先 pack -> 最右，已选标签后 pack -> 在其左。
+        # 控件本体、选项、默认值、切换回调与扫描逻辑 100% 原样，功能零改动。
+        scope = tk.Frame(statusbar, bg=C["notice_bg"])
+        scope.pack(side="right", padx=(4, 8))
         if key == "large":
             # 扫描范围：下拉菜单（盘符 + 可用空间），并保留「全部磁盘」
             drives = get_fixed_drives()
@@ -828,32 +857,21 @@ class App:
             labels.insert(0, all_label)
             mapping[all_label] = "__ALL__"
             dv = tk.StringVar(value=labels[1] if len(labels) > 1 else labels[0])
-            tk.Label(bar, text="扫描范围", bg=C["page_bg"], fg=C["text_sub"],
+            tk.Label(scope, text="扫描范围", bg=C["notice_bg"], fg=C["notice_fg"],
                      font=F["body"]).pack(side="left", padx=(0, 4))
-            ttk.Combobox(bar, textvariable=dv, values=labels, state="readonly",
-                         width=16, font=F["body"]).pack(side="left")
+            ttk.Combobox(scope, textvariable=dv, values=labels, state="readonly",
+                         width=18, font=F["body"]).pack(side="left")
             self.pages[key]["drive_var"] = dv
             self.pages[key]["drive_labels"] = mapping
             self.pages[key]["all_drives"] = drives
-            # 文件大小：下拉菜单式，6 档固定阈值
-            # 扫描动作统一由头部「一键扫描」发起；筛选栏只保留两个下拉，
-            # 不再放置与头部重复的「扫描大文件」「暂停」按钮。
-            tk.Label(bar, text="文件大小", bg=C["page_bg"], fg=C["text_sub"],
-                     font=F["body"]).pack(side="left", padx=(12, 4))
-            sv = tk.StringVar(value="4G以上")
-            ttk.Combobox(bar, textvariable=sv, values=SIZE_CHOICES,
-                         state="readonly", width=10, font=F["body"]).pack(side="left")
-            self.pages[key]["size_var"] = sv
-        if key in AGE_SCOPE_KEYS:
+        elif key in AGE_SCOPE_KEYS:
             # 微信 / 企业微信 / WPS 三个专清共用同一套「清理范围」下拉：
             # 选项、默认值「全部」、只读样式与切换反馈完全一致。
-            af = tk.Frame(bar, bg=C["page_bg"])
-            af.pack(side="left")
-            tk.Label(af, text="清理范围：", bg=C["page_bg"], fg=C["text_sub"],
-                     font=F["body"]).pack(side="left")
+            tk.Label(scope, text="清理范围", bg=C["notice_bg"], fg=C["notice_fg"],
+                     font=F["body"]).pack(side="left", padx=(0, 4))
             av = tk.StringVar(value="全部")
-            ttk.Combobox(af, textvariable=av, values=list(AGE_MAP),
-                         state="readonly", width=9).pack(side="left")
+            ttk.Combobox(scope, textvariable=av, values=list(AGE_MAP),
+                         state="readonly", width=12, font=F["body"]).pack(side="left")
             self.pages[key]["age_var"] = av
             # v1.10.1：切换范围后必须重扫 —— 扫描阶段就按天数过滤，
             # 表格、大小、文件数、详情位置与清理目标都会随范围变化。
@@ -871,18 +889,6 @@ class App:
                 except Exception:
                     pass
             av.trace_add("write", _on_age_change)
-
-        # 扫描完成提示条（v1.12.0）：与「磁盘清理」的 checkup_tip 完全同款 ——
-        # notice_bg 中性底 + 1px hairline 描边 + body 字号 + 左侧提示 / 右侧已选。
-        # 复用原状态栏所在行与 pady，不新增纵向高度、不动任何既有间距。
-        statusbar = tk.Frame(page, bg=C["notice_bg"],
-                             highlightbackground=C["notice_border"],
-                             highlightthickness=1)
-        statusbar.pack(fill="x", padx=16, pady=(0, 3))
-        status = tk.Label(statusbar, text="点击右上角「一键扫描」开始扫描…",
-                          bg=C["notice_bg"], fg=C["notice_fg"],
-                          font=F["body"], anchor="w", padx=12, pady=4)
-        status.pack(side="left", fill="x", expand=True)
         sel_var = tk.StringVar(value="已选 0 项 / 0 B")
         tk.Label(statusbar, textvariable=sel_var, bg=C["notice_bg"],
                  fg=C["text"], font=F["body_bold"],
