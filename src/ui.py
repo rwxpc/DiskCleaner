@@ -5,7 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 import math
 
-VERSION = "1.12.3"  # 版本号单一来源，app.py 与侧栏共用
+VERSION = "1.12.4"  # 版本号单一来源，app.py 与侧栏共用
 
 # ---------- 配色 ----------
 # 主题「精密仪器」：深墨蓝控制台侧栏 + 冷白数据区（自 v1.2.0 沿用至今）。
@@ -61,6 +61,12 @@ F = {
     "logo": ("Microsoft YaHei UI", 13, "bold"),
     "logo_sub": ("Microsoft YaHei UI", 8),
     "title": ("Microsoft YaHei UI", 17, "bold"),
+    # v1.12.4：扫描进度弹窗主标题专用像素字号（负 size 不随系统 DPI 放大）。
+    # 原用 F["title"] 17pt：长文案「正在扫描所有本地磁盘 · 企业微信专清（360天前）」
+    # 实测 532px，超出弹窗内容区 466px 被左右裁切；统一 16px 后五模块最长仅
+    # 367px，配合 wraplength 兜底，完整显示且行高 / 间距零变化。不改 F["title"]
+    # 本身，主窗口页面标题与清理进度窗不受影响。
+    "scan_title": ("Microsoft YaHei UI", -16, "bold"),
     "detail_title": ("Microsoft YaHei UI", 12, "bold"),
     "subtitle": ("Microsoft YaHei UI", 9),
     "nav": ("Microsoft YaHei UI", 9),

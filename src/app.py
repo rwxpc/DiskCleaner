@@ -138,8 +138,13 @@ class ScanProgressDialog:
         self.mag.pack(pady=(16, 6))
 
         self.title_var = tk.StringVar(value=title)
+        # v1.12.4：主标题统一为扫描窗专用像素字号 F["scan_title"]（16px 粗体，
+        # 不随 DPI 放大），并加 wraplength=440 兜底折行——微信 / 企业微信等长
+        # 文案不再因 17pt 单行溢出被裁切；五模块共用本弹窗，字号 / 行高 / 间距
+        # 天然一致，pady 与所有既有间距保持原样。
         tk.Label(box, textvariable=self.title_var, bg=C["card"], fg=C["text"],
-                 font=F["title"]).pack(pady=(0, 6))
+                 font=F["scan_title"], wraplength=440,
+                 justify="center").pack(pady=(0, 6))
 
         self.sub_var = tk.StringVar(value="准备中…")
         tk.Label(box, textvariable=self.sub_var, bg=C["card"], fg=C["text_sub"],
