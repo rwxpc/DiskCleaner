@@ -485,15 +485,57 @@ def scan_directory_names(roots: Iterable[str], names: set[str],
 
     v1.6.0：
       * 命中目录加入结果后不再深入其内部，避免遍历庞大的微信数据目录；
-      * os.walk 传入 onerror，无权限 / 不可访问目录静默跳过，不中断本盘扫描；
+      * 无权限 / 不可访问目录静默跳过，不中断本盘扫描；
       * 每个根目录独立 try/except，单盘失败不影响其余磁盘。
+    v1.12.9：改用 os.scandir + DirEntry.stat(follow_symlinks=False) 复用目录
+    枚举时已取得的属性做重解析点判定，消除旧 os.walk + 逐目录 is_reparse 的
+    os.stat（真机 WPS 扫描 98% 的 stat 来自这里）。遍历顺序、命中判定、
+    max_depth 公式、should_skip 剪枝、cancel 检查点与旧版逐条等价。
     """
     found: list[str] = []
     seen: set[str] = set()
     low_names = {n.lower() for n in names}
 
-    def _onerror(_exc):
-        return None
+    def _walk(cur: str, base_depth: int) -> bool:
+        if cancel and cancel():
+            return True
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except (OSError, PermissionError):
+            return False
+        depth = cur.count("\\") - base_depth
+        kept = []
+        for e in entries:
+            try:
+                entry_is_dir = e.is_dir()
+            except (OSError, PermissionError):
+                continue
+            if not entry_is_dir:
+                continue
+            full = e.path
+            if e.name.lower() in low_names:
+                low = os.path.normcase(os.path.abspath(full))
+                if low not in seen:
+                    seen.add(low)
+                    found.append(full)
+                continue  # 命中后不再深入
+            if depth >= max_depth:
+                continue
+            try:
+                st = e.stat(follow_symlinks=False)
+            except (OSError, PermissionError):
+                continue
+            if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                continue
+            if should_skip(full):
+                continue
+            kept.append(full)
+        # 与 os.walk 一致：先处理完整层目录名（found），再递归保留子目录
+        for full in kept:
+            if _walk(full, base_depth):
+                return True
+        return False
 
     for root in roots:
         try:
@@ -501,31 +543,6 @@ def scan_directory_names(roots: Iterable[str], names: set[str],
                 continue
         except (OSError, PermissionError):
             continue
-        base_depth = root.rstrip("\\/").count("\\")
-        try:
-            for cur, dirs, _ in os.walk(root, topdown=True,
-                                        followlinks=False, onerror=_onerror):
-                if cancel and cancel():
-                    return found
-                depth = cur.count("\\") - base_depth
-                keep = []
-                for d in dirs:
-                    full = os.path.join(cur, d)
-                    if d.lower() in low_names:
-                        low = os.path.normcase(os.path.abspath(full))
-                        if low not in seen:
-                            seen.add(low)
-                            found.append(full)
-                        continue  # 命中后不再深入
-                    if depth >= max_depth:
-                        continue
-                    try:
-                        if is_reparse(full) or should_skip(full):
-                            continue
-                    except (OSError, PermissionError):
-                        continue
-                    keep.append(d)
-                dirs[:] = keep
-        except (OSError, PermissionError):
-            continue
+        if _walk(root, root.rstrip("\\/").count("\\")):
+            return found
     return found

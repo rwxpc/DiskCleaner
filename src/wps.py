@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from core import (
     ScanItem, get_fixed_drives, path_stats, scan_directory_names,
-    is_reparse, should_skip, file_stats_older_than,
+    should_skip, file_stats_older_than, FILE_ATTRIBUTE_REPARSE_POINT,
 )
 
 KINGSOFT_NAMES = {"kingsoft", "wps office"}
@@ -90,34 +90,72 @@ def scan_wps(cancel, progress=None, days=0) -> list[ScanItem]:
         if progress:
             progress(f"扫描 WPS: {rel}")
 
+    def _walk_wps(root, on_layer, prune_skip):
+        """按 os.walk(topdown=True, followlinks=False) 的语义遍历 root 下目录树，
+        但用 os.scandir + DirEntry.stat(follow_symlinks=False) 复用目录枚举时的
+        属性做重解析点剪枝，消除逐目录 is_reparse 的 os.stat（v1.12.9）。
+        对每层调用 on_layer(cur, kept)，kept 为保留子目录的 [(name, full)]，
+        顺序与 os.walk 的 dirs 一致；命中名字的目录仍会继续深入（与原版一致）。
+        返回 True 表示因 cancel 中止。"""
+        def _walk(cur):
+            if cancel():
+                return True
+            try:
+                with os.scandir(cur) as it:
+                    entries = list(it)
+            except (OSError, PermissionError):
+                return False
+            kept = []
+            for e in entries:
+                try:
+                    if not e.is_dir():
+                        continue
+                except (OSError, PermissionError):
+                    continue
+                full = e.path
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except (OSError, PermissionError):
+                    continue
+                if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                    continue
+                if prune_skip and should_skip(full):
+                    continue
+                kept.append((e.name, full))
+            on_layer(cur, kept)
+            for _name, full in kept:
+                if _walk(full):
+                    return True
+            return False
+        return _walk(root)
+
     for root in k_roots:
         if cancel():
             break
-        for cur, dirs, _ in os.walk(root, topdown=True, followlinks=False):
-            if cancel():
-                break
-            dirs[:] = [d for d in dirs
-                       if not is_reparse(os.path.join(cur, d))
-                       and not should_skip(os.path.join(cur, d))]
-            for d in dirs:
-                low = d.lower()
-                full = os.path.join(cur, d)
+
+        def _hit(cur, kept, _root=root):
+            for name, full in kept:
+                low = name.lower()
                 if low in BACKUP_NAMES:
-                    add(full, "backup", root)
+                    add(full, "backup", _root)
                 elif low in CACHE_DIR_NAMES:
-                    add(full, low, root)
+                    add(full, low, _root)
+
+        if _walk_wps(root, _hit, True):
+            break
 
     for root in c_roots:
         if cancel():
             break
         add(root, "cloud", os.path.dirname(root))
-        for cur, dirs, _ in os.walk(root, topdown=True, followlinks=False):
-            if cancel():
-                break
-            dirs[:] = [d for d in dirs if not is_reparse(os.path.join(cur, d))]
-            for d in dirs:
-                if d.lower() in CACHE_DIR_NAMES:
-                    add(os.path.join(cur, d), d.lower(), root)
+
+        def _hit_cloud(cur, kept, _root=root):
+            for name, full in kept:
+                if name.lower() in CACHE_DIR_NAMES:
+                    add(full, name.lower(), _root)
+
+        if _walk_wps(root, _hit_cloud, False):
+            break
 
     items.sort(key=lambda x: x.size, reverse=True)
     return items
