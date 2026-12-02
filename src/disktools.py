@@ -460,41 +460,43 @@ def scan_junk_files(drive, cancel, progress=None) -> list[ScanItem]:
     专有路径；遍历时剪枝系统 / 程序 / 回收站目录，跳过重解析点与内核独占
     文件。清理目标一律是精确文件路径（files），绝不整目录删除，与
     「所见即所删」「混合目录防误删」约定一致。
+    v1.12.8：遍历改用 core.iter_file_stats()（os.scandir / DirEntry.stat），
+    直接读 st.st_size，不再对每个命中文件调 is_reparse + getsize；剪枝规则
+    JUNK_SCAN_SKIP_DIRS 经 skip_dir_names 透传，输出（类别 / 大小 / 文件数 /
+    精确路径 / roots / 顺序）与 os.walk 版逐条一致。
     """
     buckets = {
         r["name"]: {"rule": r, "size": 0, "count": 0, "files": [], "roots": set()}
         for r in JUNK_FILE_RULES
     }
-    for root, dirs, files in os.walk(drive, topdown=True, followlinks=False):
+    norm_drive = os.path.normpath(drive)
+    # v1.12.8：与 os.walk 版逐条等价，但改用 _scan_entries 的 DirEntry.stat()
+    # 一次取得文件大小与重解析点属性，省掉每文件 is_reparse + getsize 两次 stat。
+    # JUNK_SCAN_SKIP_DIRS 是按目录名剪枝的独立规则，通过 skip_dir_names 透传；
+    # max_depth=64 远超 Windows 常规路径上限，等价于 os.walk 的无深度限制遍历。
+    for fp, st in iter_file_stats(drive, cancel, max_depth=64,
+                                  skip_dir_names=JUNK_SCAN_SKIP_DIRS):
         if cancel():
             break
-        dirs[:] = [
-            d for d in dirs
-            if d.lower() not in JUNK_SCAN_SKIP_DIRS
-            and not is_reparse(os.path.join(root, d))
-        ]
-        for fn in files:
-            if cancel():
-                break
-            if fn.lower() in SKIP_LARGE_FILE_NAMES:
-                continue
-            rule = _junk_rule_for(fn)
-            if rule is None:
-                continue
-            fp = os.path.join(root, fn)
-            try:
-                if is_reparse(fp):
-                    continue
-                size = os.path.getsize(fp)
-            except OSError:
-                continue
-            b = buckets[rule["name"]]
-            b["size"] += size
-            b["count"] += 1
-            b["files"].append(fp)
-            b["roots"].add(root)
-            if progress and b["count"] % 200 == 0:
-                progress(f"正在查找：{rule['name']}（{b['count']} 个文件）")
+        fn = os.path.basename(fp)
+        if fn.lower() in SKIP_LARGE_FILE_NAMES:
+            continue
+        rule = _junk_rule_for(fn)
+        if rule is None:
+            continue
+        if st is None:
+            continue  # 与旧 getsize 抛 OSError 时跳过一致
+        b = buckets[rule["name"]]
+        b["size"] += st.st_size
+        b["count"] += 1
+        b["files"].append(fp)
+        # 复现 os.walk 第一层 root 原样：drive 带尾斜杠时 dirname(fp) 会少一个斜杠
+        root = os.path.dirname(fp)
+        if root == norm_drive:
+            root = drive
+        b["roots"].add(root)
+        if progress and b["count"] % 200 == 0:
+            progress(f"正在查找：{rule['name']}（{b['count']} 个文件）")
     items: list[ScanItem] = []
     for r in JUNK_FILE_RULES:
         if progress:

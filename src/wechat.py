@@ -221,7 +221,7 @@ def _build_items(roots, app, cancel, progress, scan_info="", days=0):
         for fp, st in iter_file_stats(root, cancel, max_depth=24):
             if cancel():
                 break
-            if not file_within_age(fp, cutoff):
+            if not file_within_age(fp, cutoff, st):
                 continue  # 不在「清理范围」内的新文件，不统计也不清理
             cat = _classify_file(fp)
             d = os.path.dirname(fp)

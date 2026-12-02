@@ -127,7 +127,8 @@ def should_skip(path: str) -> bool:
 
 
 def _scan_entries(path: str, cancel: Callable[[], bool] | None = None,
-                  max_depth: int = 24) -> Iterable[tuple]:
+                  max_depth: int = 24,
+                  skip_dir_names: set | None = None) -> Iterable[tuple]:
     """内部遍历：产出 (文件路径, stat_result)，供 iter_files / path_stats 复用。
 
     v1.12.6：用 os.scandir 的 DirEntry 一次取得文件属性与大小。Windows 上
@@ -135,6 +136,8 @@ def _scan_entries(path: str, cancel: Callable[[], bool] | None = None,
     os.walk + is_reparse(逐路径 os.stat) + 调用方 getsize 会对每个文件做 2~3
     次 stat，cProfile 实测 nt.stat 占扫描耗时约 80%。
     遍历顺序、dirs 剪枝、重解析点判定、深度公式与 cancel 检查点均与旧版等价。
+    v1.12.8：skip_dir_names 非空时按目录名（小写）剪枝，供非 C 盘垃圾文件扫描
+    沿用自己独立的 JUNK_SCAN_SKIP_DIRS 规则；默认 None 时行为逐字不变。
     """
     if os.path.isfile(path):
         # 旧 iter_files 对单文件直接 yield（不检查重解析点）；stat 失败给 None，
@@ -172,7 +175,11 @@ def _scan_entries(path: str, cancel: Callable[[], bool] | None = None,
                 continue  # 重解析点目录不递归、重解析点文件不产出
             if e.is_dir(follow_symlinks=False):
                 p = e.path
-                if not should_skip(p) and rel < max_depth:
+                if skip_dir_names is None:
+                    skip = should_skip(p)
+                else:
+                    skip = e.name.lower() in skip_dir_names
+                if not skip and rel < max_depth:
                     subdirs.append(p)
             else:
                 files.append((e.path, st))
@@ -207,15 +214,17 @@ def path_stats(path: str, cancel: Callable[[], bool] | None = None) -> tuple[int
 
 
 def iter_file_stats(path: str, cancel: Callable[[], bool] | None = None,
-                    max_depth: int = 24) -> Iterable[tuple]:
+                    max_depth: int = 24,
+                    skip_dir_names: set | None = None) -> Iterable[tuple]:
     """遍历并产出 (文件路径, stat_result)，供需要文件大小的扫描模块复用。
 
     v1.12.7：与 iter_files 完全同源（同一 _scan_entries），仅把遍历时已由
     DirEntry.stat() 取得的 stat_result 一并返回，调用方无需再对同一路径调用
     getsize（省一次 stat 系统调用）。遍历顺序、剪枝、重解析点、深度公式与
     cancel 检查点逐条一致。stat 为 None 表示单文件且 stat 失败，调用方应跳过。
+    v1.12.8：skip_dir_names 透传到 _scan_entries，默认 None 时行为逐字不变。
     """
-    return _scan_entries(path, cancel, max_depth)
+    return _scan_entries(path, cancel, max_depth, skip_dir_names)
 
 
 def cutoff_timestamp(days: int | None) -> float:
@@ -224,7 +233,7 @@ def cutoff_timestamp(days: int | None) -> float:
     return time.time() - days * 86400
 
 
-def file_within_age(path: str, cutoff: float) -> bool:
+def file_within_age(path: str, cutoff: float, st=None) -> bool:
     """判断单个文件是否落在「清理范围」内（最后修改时间早于截止时间）。
 
     v1.10.1：三个专清「扫描阶段即筛选」与清理层共用同一判定，保证表格里
@@ -234,24 +243,45 @@ def file_within_age(path: str, cutoff: float) -> bool:
     移动后创建时间会被重置，反而会把旧文件误判为新文件。
     cutoff <= 0 表示不限时间；读取时间失败时保守判定为「不在范围内」，
     避免误删无法确认年龄的文件。
+    v1.12.8：调用方若已持有遍历时 DirEntry.stat() 得到的 stat_result，可传入
+    st 直接读 st_mtime，省掉一次 getmtime 的 stat 系统调用；不传 st 时行为
+    与旧版逐字一致（清理层判定等仍走 os.path.getmtime）。
     """
     if not cutoff:
         return True
+    if st is not None:
+        try:
+            return st.st_mtime < cutoff
+        except (AttributeError, OSError):
+            return False
     try:
         return os.path.getmtime(path) < cutoff
     except OSError:
         return False
 
 
+def file_stats_older_than(path: str, days: int | None,
+                          cancel: Callable[[], bool] | None = None) -> list[tuple]:
+    """返回早于指定天数的 (文件路径, stat_result) 列表。
+
+    v1.12.8：与 files_older_than 同一套遍历与「清理范围」时间判定，但把
+    DirEntry.stat() 已取得的 stat_result 一并返回，供 WPS 等需要同时统计
+    文件大小的调用方复用，避免对每个文件再调一次 getsize。
+    """
+    cutoff = cutoff_timestamp(days)
+    return [(fp, st) for fp, st in iter_file_stats(path, cancel)
+            if file_within_age(fp, cutoff, st)]
+
+
 def files_older_than(path: str, days: int | None,
                      cancel: Callable[[], bool] | None = None) -> list[str]:
-    """返回早于指定天数的文件列表（days 为 None 或 0 时返回全部）。"""
-    cutoff = cutoff_timestamp(days)
-    result = []
-    for fp in iter_files(path, cancel):
-        if file_within_age(fp, cutoff):
-            result.append(fp)
-    return result
+    """返回早于指定天数的文件列表（days 为 None 或 0 时返回全部）。
+
+    v1.12.8：改为复用 file_stats_older_than（同一遍历、同一时间判定），
+    时间基准改由 st_mtime 取得，省掉每文件一次 getmtime 的 stat；返回类型、
+    顺序、口径与旧版逐条一致。
+    """
+    return [fp for fp, _st in file_stats_older_than(path, days, cancel)]
 
 
 def _op_struct():

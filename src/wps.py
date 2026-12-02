@@ -4,7 +4,7 @@ from __future__ import annotations
 import os
 from core import (
     ScanItem, get_fixed_drives, path_stats, scan_directory_names,
-    is_reparse, should_skip, files_older_than,
+    is_reparse, should_skip, file_stats_older_than,
 )
 
 KINGSOFT_NAMES = {"kingsoft", "wps office"}
@@ -62,15 +62,13 @@ def scan_wps(cancel, progress=None, days=0) -> list[ScanItem]:
         if key in seen or not os.path.isdir(path) or cancel():
             return
         if days:
-            matched = files_older_than(path, days, cancel)
+            matched = file_stats_older_than(path, days, cancel)
             size = 0
-            for fp in matched:
-                try:
-                    size += os.path.getsize(fp)
-                except OSError:
-                    pass
+            for _fp, st in matched:
+                if st is not None:
+                    size += st.st_size  # 旧 os.path.getsize 抛 OSError 时 pass
             count = len(matched)
-            files = matched
+            files = [fp for fp, _st in matched]
         else:
             size, count = path_stats(path, cancel)
             files = []
