@@ -126,41 +126,83 @@ def should_skip(path: str) -> bool:
     return False
 
 
+def _scan_entries(path: str, cancel: Callable[[], bool] | None = None,
+                  max_depth: int = 24) -> Iterable[tuple]:
+    """内部遍历：产出 (文件路径, stat_result)，供 iter_files / path_stats 复用。
+
+    v1.12.6：用 os.scandir 的 DirEntry 一次取得文件属性与大小。Windows 上
+    DirEntry.stat() 复用目录枚举时的 WIN32_FIND_DATA，无需额外系统调用；旧实现
+    os.walk + is_reparse(逐路径 os.stat) + 调用方 getsize 会对每个文件做 2~3
+    次 stat，cProfile 实测 nt.stat 占扫描耗时约 80%。
+    遍历顺序、dirs 剪枝、重解析点判定、深度公式与 cancel 检查点均与旧版等价。
+    """
+    if os.path.isfile(path):
+        # 旧 iter_files 对单文件直接 yield（不检查重解析点）；stat 失败给 None，
+        # 由调用方按各自旧语义处理（iter_files 仍 yield 路径、path_stats 跳过）。
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            st = None
+        yield path, st
+        return
+
+    base_depth = path.rstrip("\\/").count("\\")
+    cancelled = False
+
+    def _walk(cur):
+        nonlocal cancelled
+        if cancelled:
+            return
+        if cancel and cancel():
+            cancelled = True
+            return
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError:
+            return  # 与 os.walk 的 onerror=None 一致：不可访问目录静默跳过
+        rel = cur.count("\\") - base_depth
+        subdirs, files = [], []
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue  # 与 is_reparse 失败返回 True（跳过）一致
+            if getattr(st, "st_file_attributes", 0) & FILE_ATTRIBUTE_REPARSE_POINT:
+                continue  # 重解析点目录不递归、重解析点文件不产出
+            if e.is_dir(follow_symlinks=False):
+                p = e.path
+                if not should_skip(p) and rel < max_depth:
+                    subdirs.append(p)
+            else:
+                files.append((e.path, st))
+        for fp, st in files:
+            yield fp, st
+        for d in subdirs:
+            if cancelled:
+                return
+            for item in _walk(d):
+                yield item
+
+    for item in _walk(path):
+        yield item
+
+
 def iter_files(path: str, cancel: Callable[[], bool] | None = None,
                max_depth: int = 24) -> Iterable[str]:
     """安全遍历目录下的文件（跳过重解析点与系统目录，避免死循环）。"""
-    if os.path.isfile(path):
-        yield path
-        return
-    base_depth = path.rstrip("\\/").count("\\")
-    for root, dirs, files in os.walk(path, topdown=True, followlinks=False):
-        if cancel and cancel():
-            return
-        dirs[:] = [
-            d for d in dirs
-            if not is_reparse(os.path.join(root, d))
-            and not should_skip(os.path.join(root, d))
-            and (root.count("\\") - base_depth) < max_depth
-        ]
-        for f in files:
-            fp = os.path.join(root, f)
-            try:
-                if is_reparse(fp):
-                    continue
-            except OSError:
-                continue
-            yield fp
+    for fp, _st in _scan_entries(path, cancel, max_depth):
+        yield fp
 
 
 def path_stats(path: str, cancel: Callable[[], bool] | None = None) -> tuple[int, int]:
     """统计路径下文件总字节数与文件数。"""
     total = count = 0
-    for fp in iter_files(path, cancel):
-        try:
-            total += os.path.getsize(fp)
-            count += 1
-        except OSError:
-            pass
+    for _fp, st in _scan_entries(path, cancel):
+        if st is None:
+            continue  # 与旧 getsize 抛 OSError 时跳过一致
+        total += st.st_size
+        count += 1
     return total, count
 
 
