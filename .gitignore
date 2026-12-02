@@ -65,3 +65,5 @@ src/v1129_*.png
 v1129_report.*
 build/report_check.*
 src/v1130_*.png
+src/v1131_*.png
+build/report_check_v1131.*

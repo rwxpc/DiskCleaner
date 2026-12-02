@@ -18,6 +18,12 @@ FILE_FLAG_BACKUP_SEMANTICS = 0x02000000  # 允许对目录打开句柄
 MOVEFILE_DELAY_UNTIL_REBOOT = 0x00000004  # MoveFileExW 标志：重启时删除
 ERROR_SHARING_VIOLATION = 32
 
+# v1.12.11：Win7 的 SHFileOperationW 每次调用都会重建 Shell 命名空间、
+# 同步写回收站索引并向 explorer.exe 广播 SHCNE_DELETE；逐文件调用在文件
+# 多时呈 O(N^2) 且内存持续升高。改为一次调用删一批，调用数 N -> N/64。
+RECYCLE_BATCH = 64          # 每批最多路径数
+RECYCLE_BATCH_CHARS = 8192  # 每批 pFrom 总字符上限，兼容 Win7 缓冲区
+
 DOC_EXTS = {
     ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
     ".wps", ".et", ".dps", ".odt", ".ods", ".odp", ".rtf",
@@ -284,18 +290,26 @@ def files_older_than(path: str, days: int | None,
     return [fp for fp, _st in file_stats_older_than(path, days, cancel)]
 
 
+class SHFILEOPSTRUCTW(ctypes.Structure):
+    """模块级单例类型。
+
+    v1.12.11 前 _op_struct() 每删一个文件都动态执行一次 class 定义（ctypes
+    元类构造 + 8 个字段描述符），N 个文件 = N 个临时类型对象，在 Win7 大批量
+    清理时既吃 CPU 又造成内存抖动。类型只定义一次，每次调用仅创建实例。
+    """
+    _fields_ = [
+        ("hwnd", wintypes.HWND),
+        ("wFunc", wintypes.UINT),
+        ("pFrom", ctypes.c_wchar_p),
+        ("pTo", ctypes.c_wchar_p),
+        ("fFlags", ctypes.c_ushort),
+        ("fAnyOperationsAborted", wintypes.BOOL),
+        ("hNameMappings", ctypes.c_void_p),
+        ("lpszProgressTitle", ctypes.c_wchar_p),
+    ]
+
+
 def _op_struct():
-    class SHFILEOPSTRUCTW(ctypes.Structure):
-        _fields_ = [
-            ("hwnd", wintypes.HWND),
-            ("wFunc", wintypes.UINT),
-            ("pFrom", ctypes.c_wchar_p),
-            ("pTo", ctypes.c_wchar_p),
-            ("fFlags", ctypes.c_ushort),
-            ("fAnyOperationsAborted", wintypes.BOOL),
-            ("hNameMappings", ctypes.c_void_p),
-            ("lpszProgressTitle", ctypes.c_wchar_p),
-        ]
     return SHFILEOPSTRUCTW()
 
 
@@ -348,6 +362,12 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
     Python 3 的 c_wchar_p 字段赋值会拒绝内嵌 NUL（ValueError: embedded null
     character）。必须改用 create_unicode_buffer 保留内嵌 NUL，再以 buffer 的地址
     赋给 c_void_p 型 pFrom，否则整个清理流程会静默失败。
+
+    v1.12.11：改为**批量**调用。Win7 的 SHFileOperationW 每次调用都会重建 Shell
+    命名空间、同步写回收站索引并向 explorer.exe 广播 SHCNE_DELETE，逐文件调用在
+    文件多时呈 O(N^2) 且内存持续升高（清理永远完不成、CPU 99%）。现在每批最多
+    RECYCLE_BATCH 个路径由一次 Shell 调用删除，调用数 N -> N/64；批后以文件是否
+    仍在磁盘判定成败（部分失败会留下文件），整批调用失败时才退化为单文件重试。
     """
     valid = []
     for p in paths:
@@ -361,39 +381,90 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
     if not valid:
         return 0, [], 0
     ok_count, failed, reboot_count = 0, [], 0
-    # 逐个删除：既能汇报实时进度，也避免超长双 NUL 缓冲区与单次失败拖垮整批。
-    for idx, p in enumerate(valid, 1):
-        if cancel and cancel():
-            break
-        # v1.12.10：每 32 个文件主动让出一次 CPU，大批量删除不独占核心
-        if idx % 32 == 0:
-            time.sleep(0)
-        buf = ctypes.create_unicode_buffer(p + "\0\0")  # 双 NUL 结尾
+
+    def _call(buf_text):
+        """一次 SHFileOperationW 调用，返回 Shell 是否报告整体成功。"""
+        buf = ctypes.create_unicode_buffer(buf_text)
         op = _op_struct()
         op.hwnd = None
         op.wFunc = 3  # FO_DELETE
         op.pFrom = ctypes.cast(buf, ctypes.c_wchar_p)
         op.pTo = None
         op.fFlags = RECYCLE_FLAG
-        ret = -1
         try:
             ret = ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op))
         except Exception:
-            pass
-        success = ret == 0 and not op.fAnyOperationsAborted
-        status = True if success else False
-        if success:
-            ok_count += 1
-        elif reboot_on_locked and is_file_locked(p) and schedule_delete_on_reboot(p):
+            return False
+        return ret == 0 and not op.fAnyOperationsAborted
+
+    def _fail_or_reboot(p):
+        nonlocal reboot_count
+        if reboot_on_locked and is_file_locked(p) and schedule_delete_on_reboot(p):
             reboot_count += 1
-            status = "reboot"
-        else:
-            failed.append(p)
-        if progress:
-            try:
-                progress(idx, total, p, status)
-            except Exception:
-                pass
+            return "reboot"
+        failed.append(p)
+        return False
+
+    def _is_gone(p):
+        try:
+            return not os.path.exists(p)
+        except OSError:
+            return False
+
+    max_batch = RECYCLE_BATCH  # 自适应：整批失败后下调，成功批次沿用
+
+    def _delete_batch(batch):
+        """删一批并返回每个路径是否已消失。
+
+        整批调用失败时对半拆分重试：Win7 对过长的 pFrom 可能整批失败，拆半后
+        仍能保持批量，不会退化成「每文件一次 Shell 调用」把问题又带回来。
+        """
+        nonlocal max_batch
+        if len(batch) == 1:
+            _call(batch[0] + "\0\0")
+            return [_is_gone(batch[0])]
+        if _call("\0".join(batch) + "\0\0"):
+            return [_is_gone(p) for p in batch]
+        max_batch = min(max_batch, max(len(batch) // 2, 1))
+        mid = len(batch) // 2
+        return _delete_batch(batch[:mid]) + _delete_batch(batch[mid:])
+
+    idx, n = 0, len(valid)
+    while idx < n:
+        # 批边界检查 cancel：点「停止清理」后最多再删当前一批（<=64 项），
+        # 不会再启动新的 Shell 调用。
+        if cancel and cancel():
+            break
+        # 按数量 + 总字符数双重限制组批，Win7 上避免超长 pFrom 缓冲区
+        batch, chars = [], 0
+        while idx < n:
+            p = valid[idx]
+            need = len(p) + 1
+            if batch and (len(batch) >= max_batch
+                          or chars + need > RECYCLE_BATCH_CHARS):
+                break
+            batch.append(p)
+            chars += need
+            idx += 1
+        if not batch:
+            break
+        start = idx - len(batch) + 1  # 本批在 valid 中的 1-based 起始序号
+        # pFrom = "路径\0路径\0…\0\0"，一次 Shell 调用删整批
+        gone_flags = _delete_batch(batch)
+        for j, (p, gone) in enumerate(zip(batch, gone_flags), start):
+            if gone:
+                # 批量调用不逐项返回状态：文件已消失即成功；部分失败会留下文件
+                ok_count += 1
+                st = True
+            else:
+                st = _fail_or_reboot(p)
+            if progress:
+                try:
+                    progress(j, total, p, st)
+                except Exception:
+                    pass
+        # 每批主动让出 CPU：Shell 调用同步阻塞，批间把时间片还给系统
+        time.sleep(0)
     return ok_count, failed, reboot_count
 
 

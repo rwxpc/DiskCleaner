@@ -342,14 +342,21 @@ class DeleteProgressDialog:
 
         try:
             recycle_targets, permanent_targets = [], []
+            seen_r, seen_p = set(), set()
             for it in items:
-                paths = collect_fn(it, days)
-                if getattr(it, "no_recycle", False):
-                    permanent_targets.extend(paths)
-                else:
-                    recycle_targets.extend(paths)
-            recycle_targets = list(dict.fromkeys(recycle_targets))
-            permanent_targets = list(dict.fromkeys(permanent_targets))
+                permanent = getattr(it, "no_recycle", False)
+                # v1.12.11：边收集边去重。旧实现先 extend 成两份全量列表，
+                # 再 list(dict.fromkeys(...)) 各生成一份新列表，峰值同时持有
+                # 3 份全量路径；现在只有 1 份列表 + 2 份 set，用完即释放。
+                for p in collect_fn(it, days):
+                    if permanent:
+                        if p not in seen_p:
+                            seen_p.add(p)
+                            permanent_targets.append(p)
+                    elif p not in seen_r:
+                        seen_r.add(p)
+                        recycle_targets.append(p)
+            del seen_r, seen_p
             total = len(recycle_targets) + len(permanent_targets)
             self.q.put(("collected", total))
             if not total:
