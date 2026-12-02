@@ -28,6 +28,7 @@ DiskCleaner[0-9]*.exe
 磁盘清理小助手*.exe
 磁盘清理助手*.exe
 电脑C盘清理工具DiskMate.exe
+DiskMate*.exe
 
 # ---- WorkBuddy 本地工作区数据（含会话记忆，不公开）----
 .workbuddy/
@@ -67,3 +68,6 @@ build/report_check.*
 src/v1130_*.png
 src/v1131_*.png
 build/report_check_v1131.*
+src/v1132_*.png
+build/diag_v1132*.py
+build/*_v1132.py

@@ -6,6 +6,7 @@ import ctypes
 import os
 import shutil
 import time
+from collections import deque
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from typing import Callable, Iterable
@@ -23,6 +24,11 @@ ERROR_SHARING_VIOLATION = 32
 # 多时呈 O(N^2) 且内存持续升高。改为一次调用删一批，调用数 N -> N/64。
 RECYCLE_BATCH = 64          # 每批最多路径数
 RECYCLE_BATCH_CHARS = 8192  # 每批 pFrom 总字符上限，兼容 Win7 缓冲区
+# v1.12.12：残留文件重试的批大小。绝不下调到 1（逐文件 Shell 调用是
+# Win7 上 CPU 99% / 内存持续升高 / 清理完不成的真实根因）。
+RECYCLE_RETRY_BATCH = 8
+# v1.12.12：清理诊断计数，供 Win7 真机核对批量是否生效（每次调用重置）。
+LAST_CLEAN_DIAG = {"files": 0, "batches": 0, "shell_calls": 0, "retries": 0}
 
 DOC_EXTS = {
     ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".pdf",
@@ -363,27 +369,36 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
     character）。必须改用 create_unicode_buffer 保留内嵌 NUL，再以 buffer 的地址
     赋给 c_void_p 型 pFrom，否则整个清理流程会静默失败。
 
-    v1.12.11：改为**批量**调用。Win7 的 SHFileOperationW 每次调用都会重建 Shell
-    命名空间、同步写回收站索引并向 explorer.exe 广播 SHCNE_DELETE，逐文件调用在
-    文件多时呈 O(N^2) 且内存持续升高（清理永远完不成、CPU 99%）。现在每批最多
-    RECYCLE_BATCH 个路径由一次 Shell 调用删除，调用数 N -> N/64；批后以文件是否
-    仍在磁盘判定成败（部分失败会留下文件），整批调用失败时才退化为单文件重试。
+    v1.12.11：改为批量调用，消除逐文件 Shell 的 O(N^2)。
+    v1.12.12：修正批量实现的致命缺陷 —— 旧版用 _call 的「整批返回值」决定
+    是否递归对半拆批，并把 max_batch 单调下调。Win7 上多路径 pFrom +
+    FOF_ALLOWUNDO 常返回非 0（或 fAnyOperationsAborted 置位）但文件其实已删除，
+    于是 64 个文件被拆出 127 次调用、批大小最终降到 1，彻底退化成逐文件 Shell
+    （实测 200 文件：ret=0 时 4 次调用，ret!=0 时 263 次）。这正是 Win7 上
+    CPU 99% / 内存持续升高 / 清理一直完不成的真实根因。
+    现在固定「一次批量调用 -> exists 判定 -> 仅对残留项按固定小批重试一次」，
+    完全不看 Shell 返回值，调用数与 Win7 / Win10 的返回值差异无关。
     """
-    valid = []
+    LAST_CLEAN_DIAG.update(files=0, batches=0, shell_calls=0, retries=0)
+    # v1.12.12：deque 流式消费，处理完一批就少一批，内存随清理进度下降，
+    # 不再额外持有一份与 app 层等长的全量 valid 列表直到函数返回。
+    pending = deque()
     for p in paths:
         try:
             ap = os.path.abspath(p)
             if os.path.exists(ap):
-                valid.append(ap)
+                pending.append(ap)
         except OSError:
             pass
-    total = len(valid)
-    if not valid:
+    total = len(pending)
+    LAST_CLEAN_DIAG["files"] = total
+    if not pending:
         return 0, [], 0
     ok_count, failed, reboot_count = 0, [], 0
 
     def _call(buf_text):
-        """一次 SHFileOperationW 调用，返回 Shell 是否报告整体成功。"""
+        """一次 SHFileOperationW 调用。返回值仅作参考，绝不用于判定成败。"""
+        LAST_CLEAN_DIAG["shell_calls"] += 1
         buf = ctypes.create_unicode_buffer(buf_text)
         op = _op_struct()
         op.hwnd = None
@@ -411,44 +426,48 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
         except OSError:
             return False
 
-    max_batch = RECYCLE_BATCH  # 自适应：整批失败后下调，成功批次沿用
-
     def _delete_batch(batch):
-        """删一批并返回每个路径是否已消失。
+        """删一批并返回每个路径是否已消失：固定 1 次批量调用 + 残留小批重试。
 
-        整批调用失败时对半拆分重试：Win7 对过长的 pFrom 可能整批失败，拆半后
-        仍能保持批量，不会退化成「每文件一次 Shell 调用」把问题又带回来。
+        不递归、不对半拆、不下调批大小：Win7 的整批返回值不可靠，只能以
+        os.path.exists 逐项判定。任何返回值下调用数都恒为 ceil(N/64)。
         """
-        nonlocal max_batch
-        if len(batch) == 1:
-            _call(batch[0] + "\0\0")
-            return [_is_gone(batch[0])]
-        if _call("\0".join(batch) + "\0\0"):
-            return [_is_gone(p) for p in batch]
-        max_batch = min(max_batch, max(len(batch) // 2, 1))
-        mid = len(batch) // 2
-        return _delete_batch(batch[:mid]) + _delete_batch(batch[mid:])
+        _call("\0".join(batch) + "\0\0")
+        gone = [_is_gone(p) for p in batch]
+        still = [p for p, ok in zip(batch, gone) if not ok]
+        if still:
+            LAST_CLEAN_DIAG["retries"] += 1
+            # 仅对残留项按固定小批重试一次；即便 Win7 拒绝多路径 pFrom，
+            # 也保持 8 个一批，绝不退化成逐文件调用。
+            for k in range(0, len(still), RECYCLE_RETRY_BATCH):
+                chunk = still[k:k + RECYCLE_RETRY_BATCH]
+                _call("\0".join(chunk) + "\0\0")
+            for i, p in enumerate(batch):
+                if not gone[i]:
+                    gone[i] = _is_gone(p)
+        return gone
 
-    idx, n = 0, len(valid)
-    while idx < n:
+    processed = 0
+    while pending:
         # 批边界检查 cancel：点「停止清理」后最多再删当前一批（<=64 项），
         # 不会再启动新的 Shell 调用。
         if cancel and cancel():
             break
         # 按数量 + 总字符数双重限制组批，Win7 上避免超长 pFrom 缓冲区
         batch, chars = [], 0
-        while idx < n:
-            p = valid[idx]
+        while pending:
+            p = pending[0]
             need = len(p) + 1
-            if batch and (len(batch) >= max_batch
+            if batch and (len(batch) >= RECYCLE_BATCH
                           or chars + need > RECYCLE_BATCH_CHARS):
                 break
+            pending.popleft()
             batch.append(p)
             chars += need
-            idx += 1
         if not batch:
             break
-        start = idx - len(batch) + 1  # 本批在 valid 中的 1-based 起始序号
+        start = processed + 1  # 本批在 valid 中的 1-based 起始序号
+        LAST_CLEAN_DIAG["batches"] += 1
         # pFrom = "路径\0路径\0…\0\0"，一次 Shell 调用删整批
         gone_flags = _delete_batch(batch)
         for j, (p, gone) in enumerate(zip(batch, gone_flags), start):
@@ -463,8 +482,10 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
                     progress(j, total, p, st)
                 except Exception:
                     pass
-        # 每批主动让出 CPU：Shell 调用同步阻塞，批间把时间片还给系统
-        time.sleep(0)
+        processed += len(batch)
+        # 每批主动让出 CPU：sleep(0) 只让出剩余时间片，不真正降占用；
+        # 2ms 的休眠让系统在长清理中始终拿得到时间片。
+        time.sleep(0.002)
     return ok_count, failed, reboot_count
 
 

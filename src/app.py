@@ -14,7 +14,7 @@ from core import (
     human_size, get_fixed_drives, cutoff_timestamp, files_older_than,
     file_within_age,
     send_to_recycle_bin, delete_permanent, move_preserving_tree,
-    is_document, iter_files,
+    is_document, iter_files, LAST_CLEAN_DIAG,
 )
 import wechat
 import wps
@@ -365,6 +365,9 @@ class DeleteProgressDialog:
 
             cancel = lambda: self.cancelled.is_set()
             ok_count, failed_count, reboot_count = 0, 0, 0
+            # v1.12.12：两份全量路径列表用完后立即释放，不等到窗口关闭；
+            # core 侧已改为 deque 流式消费，删除过程中内存单调下降。
+            n_rec = len(recycle_targets)
             if recycle_targets:
                 ok, bad, reb = send_to_recycle_bin(
                     recycle_targets, progress=progress, cancel=cancel,
@@ -372,8 +375,9 @@ class DeleteProgressDialog:
                 ok_count += ok
                 failed_count += len(bad)
                 reboot_count += reb
+            del recycle_targets
             if permanent_targets and not self.cancelled.is_set():
-                offset = len(recycle_targets)
+                offset = n_rec
 
                 def perm_progress(i, t, path, status):
                     progress(offset + i, total, path, status)
@@ -384,8 +388,7 @@ class DeleteProgressDialog:
                 ok_count += ok
                 failed_count += len(bad)
                 reboot_count += reb
-            # 主动释放两份大列表，清理结束到窗口关闭前不再占内存
-            del recycle_targets, permanent_targets
+            del permanent_targets
             emit(total, total, "", forced=True)
             self.q.put(("done", (ok_count, failed_count, reboot_count)))
         except Exception as exc:
@@ -1987,6 +1990,10 @@ class App:
 
         def on_finish(ok_count, failed_count, reboot_count=0):
             self._cleaning = False
+            # v1.12.12：Win7 真机可直接从日志页核对批量是否生效
+            self.log("清理诊断（回收站）：目标 %d 项 · %d 批 · Shell 调用 %d 次 · 残留重试 %d 批"
+                     % (LAST_CLEAN_DIAG["files"], LAST_CLEAN_DIAG["batches"],
+                        LAST_CLEAN_DIAG["shell_calls"], LAST_CLEAN_DIAG["retries"]))
             self.log(f"清理：已送入回收站 {ok_count} 项，" +
                      (f"已安排重启清理 {reboot_count} 项，" if reboot_count else "") +
                      (f"失败 {failed_count} 项" if failed_count else "无失败") +
