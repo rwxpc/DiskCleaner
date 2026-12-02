@@ -26,6 +26,12 @@ from ui import (
 )
 
 APP_NAME = "DiskCleaner"
+# v1.12.10：清理进度节流间隔（秒）。工作线程最多每 0.12s 生成一帧累计快照，
+# 主线程每次 _poll 只消费 1 帧，CPU 与内存占用不随清理文件数增长。
+CLEAN_EMIT_INTERVAL = 0.12
+# v1.12.10：主线程每次轮询最多处理的消息条数。扫描大文件会逐文件投递进度，
+# 无上限时同样可能让 while True 永不返回；有上限后 CPU 恒定、消息按轮摊开。
+POLL_BATCH = 200
 AGE_MAP = {"全部": 0, "30天前": 30, "90天前": 90, "180天前": 180, "360天前": 360}
 # 支持「清理范围」时间筛选的三个专清模块（共用同一套下拉、默认值与筛选逻辑）
 AGE_SCOPE_KEYS = ("wechat", "wxwork", "wps")
@@ -196,7 +202,8 @@ class ScanProgressDialog:
         if self.closed:
             return
         try:
-            while True:
+            # v1.12.10：每轮最多 POLL_BATCH 条，随即把控制权还给 Tk 事件循环
+            for _ in range(POLL_BATCH):
                 kind, payload = self.q.get_nowait()
                 if kind == "status":
                     text, step = payload
@@ -231,7 +238,7 @@ class DeleteProgressDialog:
         self.done = 0
         self.ok_count = 0
         self.reboot_count = 0
-        self.failed = []
+        self.failed_count = 0
         self.reboot_on_locked = False
         self.on_finish = on_finish
         self.cancelled = threading.Event()
@@ -272,7 +279,10 @@ class DeleteProgressDialog:
         outline_btn(bottom, "停止清理", self._on_close,
                     fg=C["text_sub"], padx=10, pady=4).pack(side="right")
 
+        # v1.12.10：控制消息与进度快照分离。控制消息全程最多 3 条（恒定），
+        # 进度快照只保留最新 1 条，队列有界，内存不再随文件数增长。
         self.q = queue.Queue()
+        self.progress_q = queue.Queue(maxsize=1)
         # 居中显示
         self.top.update_idletasks()
         try:
@@ -287,15 +297,48 @@ class DeleteProgressDialog:
         self.reboot_on_locked = reboot_on_locked
         self.file_var.set("正在收集待清理文件…")
         self.pb.configure(mode="indeterminate")
-        self.pb.start(10)
+        self.pb.start(50)
         threading.Thread(target=self._work, args=(items, days, collect_fn),
                          daemon=True).start()
 
     def _work(self, items, days, collect_fn):
+        # v1.12.10：进度改为「累计状态快照 + 节流 + 有界队列」。
+        # 旧实现每删一个文件就 put 一条，主线程 _poll 里的 while True 全量
+        # 排空在文件数多时永不返回（生产者快于消费者），占满 CPU 且队列
+        # 无限增长、窗口冻结。现在控制消息全程最多 3 条，进度快照恒定 1 条。
+        state = {"ok": 0, "fail": 0, "reboot": 0}
+        last_emit = [0.0]
+
+        def emit(i, t, path, forced=False):
+            now = time.monotonic()
+            if not forced and now - last_emit[0] < CLEAN_EMIT_INTERVAL:
+                return
+            last_emit[0] = now
+            snap = (i, t, os.path.basename(path) if path else "",
+                    state["ok"], state["fail"], state["reboot"])
+            try:
+                self.progress_q.put_nowait(snap)
+            except queue.Full:
+                # 只保留最新一帧：丢弃旧的中间快照，内存不随文件数增长
+                try:
+                    self.progress_q.get_nowait()
+                except queue.Empty:
+                    pass
+                try:
+                    self.progress_q.put_nowait(snap)
+                except queue.Full:
+                    pass
+
         def progress(i, t, path, status):
             if self.cancelled.is_set() and i < t:
                 return
-            self.q.put(("progress", (i, t, path, status)))
+            if status == "reboot":
+                state["reboot"] += 1
+            elif status:
+                state["ok"] += 1
+            else:
+                state["fail"] += 1
+            emit(i, t, path, forced=(i >= t))
 
         try:
             recycle_targets, permanent_targets = [], []
@@ -307,31 +350,37 @@ class DeleteProgressDialog:
                     recycle_targets.extend(paths)
             recycle_targets = list(dict.fromkeys(recycle_targets))
             permanent_targets = list(dict.fromkeys(permanent_targets))
-            targets = recycle_targets + permanent_targets
-            self.q.put(("collected", targets))
-            if not targets:
-                self.q.put(("done", (0, [], 0)))
+            total = len(recycle_targets) + len(permanent_targets)
+            self.q.put(("collected", total))
+            if not total:
+                self.q.put(("done", (0, 0, 0)))
                 return
 
             cancel = lambda: self.cancelled.is_set()
-            ok_count, failed, reboot_count = 0, [], 0
+            ok_count, failed_count, reboot_count = 0, 0, 0
             if recycle_targets:
                 ok, bad, reb = send_to_recycle_bin(
                     recycle_targets, progress=progress, cancel=cancel,
                     reboot_on_locked=self.reboot_on_locked)
                 ok_count += ok
-                failed.extend(bad)
+                failed_count += len(bad)
                 reboot_count += reb
             if permanent_targets and not self.cancelled.is_set():
+                offset = len(recycle_targets)
+
                 def perm_progress(i, t, path, status):
-                    progress(len(recycle_targets) + i, len(targets), path, status)
+                    progress(offset + i, total, path, status)
+
                 ok, bad, reb = delete_permanent(
                     permanent_targets, progress=perm_progress, cancel=cancel,
                     reboot_on_locked=self.reboot_on_locked)
                 ok_count += ok
-                failed.extend(bad)
+                failed_count += len(bad)
                 reboot_count += reb
-            self.q.put(("done", (ok_count, failed, reboot_count)))
+            # 主动释放两份大列表，清理结束到窗口关闭前不再占内存
+            del recycle_targets, permanent_targets
+            emit(total, total, "", forced=True)
+            self.q.put(("done", (ok_count, failed_count, reboot_count)))
         except Exception as exc:
             self.q.put(("error", str(exc)))
 
@@ -339,63 +388,69 @@ class DeleteProgressDialog:
         self.cancelled.set()
 
     def _poll(self):
-        try:
-            while True:
+        # v1.12.10：每轮最多处理 4 条控制消息 + 1 条最新进度快照，
+        # 工作量与清理文件数无关，每次都把控制权还给 Tk 事件循环。
+        for _ in range(4):
+            try:
                 kind, payload = self.q.get_nowait()
-                if kind == "collected":
-                    targets = payload
-                    self.total = len(targets)
-                    self.sweep.set_progress(0)
-                    self.pb.stop()
-                    self.pb.configure(mode="determinate", maximum=max(self.total, 1), value=0)
-                    self.stat_var.set(f"0 / {self.total}")
-                    continue
-                if kind == "progress":
-                    i, t, path, status = payload
-                    self.done = i
-                    if status == "reboot":
-                        self.reboot_count += 1
-                    elif status:
-                        self.ok_count += 1
-                    else:
-                        self.failed.append(path)
-                    self.file_var.set(os.path.basename(path))
-                    self.pb["value"] = i
-                    self.sweep.set_progress(i / max(t, 1))
-                    self.stat_var.set(f"{i} / {t}")
-                    self.detail_var.set(
-                        f"回收站 {self.ok_count}  重启清理 {self.reboot_count}  "
-                        f"失败 {len(self.failed)}")
-                    try:
-                        self.top.title(f"正在清理 {i}/{t} — {os.path.basename(path)}")
-                    except Exception:
-                        pass
-                elif kind in ("done", "error"):
-                    if kind == "done":
-                        ok_count, failed, reboot_count = payload
-                    else:
-                        ok_count, failed, reboot_count = (
-                            self.ok_count, self.failed, self.reboot_count)
-                    self.file_var.set("清理完成" if kind == "done" else "清理出错")
-                    self.detail_var.set(
-                        f"回收站 {ok_count}  重启清理 {reboot_count}  失败 {len(failed)}")
-                    self.pb["value"] = self.pb["maximum"]
-                    self.sweep.finish()
-                    self.top.after(700, lambda: self._finish(
-                        ok_count, failed, reboot_count))
-                    return
+            except queue.Empty:
+                break
+            if kind == "collected":
+                self.total = payload
+                self.sweep.set_progress(0)
+                self.pb.stop()
+                self.pb.configure(mode="determinate",
+                                  maximum=max(self.total, 1), value=0)
+                self.stat_var.set(f"0 / {self.total}")
+                try:
+                    self.top.title(f"正在清理 {self.total} 项")
+                except Exception:
+                    pass
+                continue
+            if kind == "progress":
+                continue
+            if kind in ("done", "error"):
+                if kind == "done":
+                    ok_count, failed_count, reboot_count = payload
+                else:
+                    ok_count, failed_count, reboot_count = (
+                        self.ok_count, self.failed_count, self.reboot_count)
+                self.file_var.set("清理完成" if kind == "done" else "清理出错")
+                self.detail_var.set(
+                    f"回收站 {ok_count}  重启清理 {reboot_count}  "
+                    f"失败 {failed_count}")
+                self.pb["value"] = self.pb["maximum"]
+                self.sweep.finish()
+                try:
+                    self.top.title("清理完成" if kind == "done" else "清理出错")
+                except Exception:
+                    pass
+                self.top.after(700, lambda: self._finish(
+                    ok_count, failed_count, reboot_count))
+                return
+        try:
+            snap = self.progress_q.get_nowait()
         except queue.Empty:
-            pass
+            snap = None
+        if snap is not None:
+            i, t, name, ok, fail, reb = snap
+            self.done = i
+            self.ok_count, self.failed_count, self.reboot_count = ok, fail, reb
+            self.file_var.set(name or "…")
+            self.pb["value"] = i
+            self.sweep.set_progress(i / max(t, 1))
+            self.stat_var.set(f"{i} / {t}")
+            self.detail_var.set(f"回收站 {ok}  重启清理 {reb}  失败 {fail}")
         self.top.after(80, self._poll)
 
-    def _finish(self, ok_count, failed, reboot_count=0):
+    def _finish(self, ok_count, failed_count, reboot_count=0):
         self.sweep.stop()
         try:
             self.top.destroy()
         except Exception:
             pass
         if self.on_finish:
-            self.on_finish(ok_count, failed, reboot_count)
+            self.on_finish(ok_count, failed_count, reboot_count)
 
 
 def headless_scan():
@@ -1228,7 +1283,8 @@ class App:
             q = pg.get("queue")
             if not q:
                 continue
-            while True:
+            # v1.12.10：每页每轮最多 POLL_BATCH 条，避免大批量进度把主线程钉死
+            for _ in range(POLL_BATCH):
                 try:
                     kind, payload = q.get_nowait()
                 except queue.Empty:
@@ -1922,11 +1978,11 @@ class App:
         # 临时/缓存类（磁盘清理、微信、企业微信、WPS）才对被占用项登记重启清理。
         reboot_ok = key != "large"
 
-        def on_finish(ok_count, failed, reboot_count=0):
+        def on_finish(ok_count, failed_count, reboot_count=0):
             self._cleaning = False
             self.log(f"清理：已送入回收站 {ok_count} 项，" +
                      (f"已安排重启清理 {reboot_count} 项，" if reboot_count else "") +
-                     (f"失败 {len(failed)} 项" if failed else "无失败") +
+                     (f"失败 {failed_count} 项" if failed_count else "无失败") +
                      (f" · {scope_hint}" if key in AGE_SCOPE_KEYS else ""))
             self._refresh_disk_usage()
             # 文件系统 / 回收站元数据可能有落盘延迟，稍后再同步一次，
@@ -1946,8 +2002,8 @@ class App:
             if reboot_count:
                 msg += (f"\n{reboot_count} 项被其他程序占用，已安排在下次重启时自动删除。"
                         "\n这些文件重启前仍在磁盘上，重启清理不可还原。")
-            if failed:
-                msg += f"\n失败 {len(failed)} 项（无权限或路径失效）。"
+            if failed_count:
+                msg += f"\n失败 {failed_count} 项（无权限或路径失效）。"
             messagebox.showinfo(APP_NAME, msg)
 
         dlg = DeleteProgressDialog(

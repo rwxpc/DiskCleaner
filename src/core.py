@@ -365,6 +365,9 @@ def send_to_recycle_bin(paths: Iterable[str], progress=None, cancel=None,
     for idx, p in enumerate(valid, 1):
         if cancel and cancel():
             break
+        # v1.12.10：每 32 个文件主动让出一次 CPU，大批量删除不独占核心
+        if idx % 32 == 0:
+            time.sleep(0)
         buf = ctypes.create_unicode_buffer(p + "\0\0")  # 双 NUL 结尾
         op = _op_struct()
         op.hwnd = None
@@ -414,6 +417,9 @@ def delete_permanent(paths: Iterable[str], progress=None, cancel=None,
     for idx, p in enumerate(valid, 1):
         if cancel and cancel():
             break
+        # v1.12.10：每 32 个文件主动让出一次 CPU，大批量删除不独占核心
+        if idx % 32 == 0:
+            time.sleep(0)
         done = False
         try:
             if os.path.isdir(p) and not os.path.islink(p):
