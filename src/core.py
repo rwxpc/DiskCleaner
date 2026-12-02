@@ -206,6 +206,18 @@ def path_stats(path: str, cancel: Callable[[], bool] | None = None) -> tuple[int
     return total, count
 
 
+def iter_file_stats(path: str, cancel: Callable[[], bool] | None = None,
+                    max_depth: int = 24) -> Iterable[tuple]:
+    """遍历并产出 (文件路径, stat_result)，供需要文件大小的扫描模块复用。
+
+    v1.12.7：与 iter_files 完全同源（同一 _scan_entries），仅把遍历时已由
+    DirEntry.stat() 取得的 stat_result 一并返回，调用方无需再对同一路径调用
+    getsize（省一次 stat 系统调用）。遍历顺序、剪枝、重解析点、深度公式与
+    cancel 检查点逐条一致。stat 为 None 表示单文件且 stat 失败，调用方应跳过。
+    """
+    return _scan_entries(path, cancel, max_depth)
+
+
 def cutoff_timestamp(days: int | None) -> float:
     if not days:
         return 0.0

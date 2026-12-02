@@ -10,7 +10,7 @@ v1.11.0 起支持「扫描范围」：选择非 C 盘时不套用上述 C 盘专
 from __future__ import annotations
 import glob
 import os
-from core import ScanItem, iter_files, path_stats, is_reparse
+from core import ScanItem, iter_files, iter_file_stats, path_stats, is_reparse
 
 
 def _home() -> str:
@@ -607,15 +607,14 @@ def scan_large_files(drives, min_mb, cancel, progress=None) -> list[ScanItem]:
     for drive in drives:
         if progress:
             progress(f"正在查找大文件：{drive}")
-        for fp in iter_files(drive, cancel, max_depth=32):
+        for fp, st in iter_file_stats(drive, cancel, max_depth=32):
             if cancel():
                 return items
             if os.path.basename(fp).lower() in SKIP_LARGE_FILE_NAMES:
                 continue
-            try:
-                sz = os.path.getsize(fp)
-            except OSError:
-                continue
+            if st is None:
+                continue  # 与旧 getsize 抛 OSError 时跳过一致
+            sz = st.st_size
             if sz >= min_bytes:
                 items.append(ScanItem(
                     path=fp, name=os.path.basename(fp), category="大文件",

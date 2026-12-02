@@ -33,7 +33,7 @@ from __future__ import annotations
 import os
 from core import (
     ScanItem, DOC_EXTS, get_accessible_fixed_drives, scan_directory_names,
-    is_reparse, iter_files, cutoff_timestamp, file_within_age,
+    is_reparse, iter_files, iter_file_stats, cutoff_timestamp, file_within_age,
 )
 
 WECHAT_NAMES = {"wechat files", "wechat", "xwechat_files"}
@@ -218,7 +218,7 @@ def _build_items(roots, app, cancel, progress, scan_info="", days=0):
     for root in roots:
         if cancel():
             break
-        for fp in iter_files(root, cancel, max_depth=24):
+        for fp, st in iter_file_stats(root, cancel, max_depth=24):
             if cancel():
                 break
             if not file_within_age(fp, cutoff):
@@ -228,10 +228,9 @@ def _build_items(roots, app, cancel, progress, scan_info="", days=0):
             mark(d, cat)
             if not cat:
                 continue
-            try:
-                sz = os.path.getsize(fp)
-            except OSError:
-                continue
+            if st is None:
+                continue  # 与旧 getsize 抛 OSError 时跳过一致
+            sz = st.st_size
             b = buckets[cat]
             b["size"] += sz
             b["count"] += 1
