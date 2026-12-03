@@ -2,10 +2,10 @@
 """DiskCleaner UI 主题与可复用组件（参考 DiskMate 风格）。"""
 from __future__ import annotations
 import tkinter as tk
-from tkinter import ttk
+from tkinter import ttk, font as tkfont
 import math
 
-VERSION = "1.12.12"  # 版本号单一来源，app.py 与侧栏共用
+VERSION = "1.12.13"  # 版本号单一来源，app.py 与侧栏共用
 
 # ---------- 配色 ----------
 # 主题「精密仪器」：深墨蓝控制台侧栏 + 冷白数据区（自 v1.2.0 沿用至今）。
@@ -58,8 +58,9 @@ C = {
 # v1.6.0：整体收紧字阶（正文 10→9、标题 22→17、最小 8），
 # 在保持中文可读性的前提下压缩主窗口所需空间。
 F = {
-    "logo": ("Microsoft YaHei UI", 13, "bold"),
-    "logo_sub": ("Microsoft YaHei UI", 8),
+    # v1.12.13：侧栏固定 188px，品牌字改用像素字号，避免 DPI 放大后标题被裁切。
+    "logo": ("Microsoft YaHei UI", -15, "bold"),
+    "logo_sub": ("Microsoft YaHei UI", -9),
     "title": ("Microsoft YaHei UI", 17, "bold"),
     # v1.12.4：扫描进度弹窗主标题专用像素字号（负 size 不随系统 DPI 放大）。
     # 原用 F["title"] 17pt：长文案「正在扫描所有本地磁盘 · 企业微信专清（360天前）」
@@ -352,11 +353,17 @@ class Sidebar(tk.Frame):
             badge.create_line(10, 18, 16, 24, 25, 12, fill=C["white"], width=3,
                               capstyle="round", joinstyle="round")
         txt = tk.Frame(logo, bg=C["sidebar"])
-        txt.pack(side="left", padx=8)
-        tk.Label(txt, text="DiskCleaner", bg=C["sidebar"], fg=C["sidebar_text"],
-                 font=F["logo"]).pack(anchor="w")
-        tk.Label(txt, text="磁盘清理助手", bg=C["sidebar"], fg=C["sidebar_sub"],
-                 font=F["logo_sub"]).pack(anchor="w")
+        txt.pack(side="left", padx=8, fill="x", expand=True)
+        self.brand_text = txt
+        self.brand_font = tkfont.Font(family=F["logo"][0], size=F["logo"][1], weight=F["logo"][2])
+        self.brand_sub_font = tkfont.Font(family=F["logo_sub"][0], size=F["logo_sub"][1])
+        self.brand_label = tk.Label(txt, text="DiskCleaner", bg=C["sidebar"],
+                                    fg=C["sidebar_text"], font=self.brand_font)
+        self.brand_label.pack(anchor="w", fill="x")
+        self.brand_sub_label = tk.Label(txt, text="磁盘清理助手", bg=C["sidebar"],
+                                        fg=C["sidebar_sub"], font=self.brand_sub_font)
+        self.brand_sub_label.pack(anchor="w", fill="x")
+        txt.bind("<Configure>", self._fit_brand, add="+")
 
         # 导航（深底：未激活=侧栏底，hover=稍亮，激活=靛蓝黑底+亮字）
         for key, label, icon in nav_items:
@@ -441,6 +448,17 @@ class Sidebar(tk.Frame):
                  font=F["admin"]).pack(anchor="w", pady=(4, 1))
         tk.Label(bottom, text=f"DiskCleaner {VERSION}", bg=C["sidebar"], fg=C["sidebar_mute"],
                  font=F["small"]).pack(anchor="w", pady=(3, 0))
+
+    def _fit_brand(self, event=None):
+        """按侧栏真实可用宽度缩字；Tk 在高 DPI 下仍会放大负像素字号。"""
+        width = max(1, self.brand_text.winfo_width() - 2)
+        for label, ft, preferred, minimum in (
+                (self.brand_label, self.brand_font, 15, 8),
+                (self.brand_sub_label, self.brand_sub_font, 9, 7)):
+            size = preferred
+            while size > minimum and ft.measure(label.cget("text")) > width:
+                size -= 1
+            ft.configure(size=-size)
 
     def _nav_hover(self, btn, key, entering):
         if key == getattr(self, "active_key", None):
