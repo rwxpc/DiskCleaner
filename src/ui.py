@@ -13,7 +13,7 @@ import urllib.request
 import webbrowser
 
 APP_NAME = "DiskCleaner"
-VERSION = "1.13.1"  # 版本号单一来源，app.py 与侧栏共用
+VERSION = "1.13.2"  # 版本号单一来源，app.py 与侧栏共用
 
 # v1.13.0：关于窗口的更新检查。urllib + 系统默认浏览器不依赖嵌入式网页或
 # 新版 JavaScript，旧 Chromium 内核环境也能打开下载页；代理拦截 TLS 时仍可请求。
@@ -467,17 +467,16 @@ class Sidebar(tk.Frame):
         tk.Label(bottom, text=f"DiskCleaner {VERSION}", bg=C["sidebar"], fg=C["sidebar_mute"],
                  font=F["small"]).pack(anchor="w", pady=(3, 0))
         # v1.13.0：版本号下方的检查更新入口；点击打开关于窗口并自动检查。
+        # v1.13.2：去掉与按钮文案重复的「检查更新」文本标签，只保留居中的按钮。
         upd = tk.Frame(bottom, bg=C["sidebar"])
         upd.pack(fill="x", pady=(3, 0))
-        tk.Label(upd, text="检查更新", bg=C["sidebar"], fg=C["sidebar_sub"],
-                 font=F["small"]).pack(side="left")
         self.check_update_btn = tk.Button(
             upd, text="检查更新", command=on_about or (lambda: None),
             bg=C["sidebar_hover"], fg=C["sidebar_text"], font=F["small"],
             activebackground=C["sidebar_active"], activeforeground=C["white"],
             relief="flat", bd=0, highlightbackground=C["sidebar_line"],
             highlightthickness=1, padx=8, pady=1, cursor="hand2")
-        self.check_update_btn.pack(side="right")
+        self.check_update_btn.pack(anchor="center")
 
     def _fit_brand(self, event=None):
         """按侧栏真实可用宽度缩字；Tk 在高 DPI 下仍会放大负像素字号。"""
