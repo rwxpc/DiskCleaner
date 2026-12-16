@@ -3,9 +3,22 @@
 from __future__ import annotations
 import tkinter as tk
 from tkinter import ttk, font as tkfont
+import json
 import math
+import queue
+import ssl
+import threading
+import urllib.request
+import webbrowser
 
-VERSION = "1.12.13"  # 版本号单一来源，app.py 与侧栏共用
+APP_NAME = "DiskCleaner"
+VERSION = "1.13.0"  # 版本号单一来源，app.py 与侧栏共用
+
+# v1.13.0：关于窗口的更新检查。urllib + 系统默认浏览器不依赖嵌入式网页或
+# 新版 JavaScript，旧 Chromium 内核环境也能打开下载页；代理拦截 TLS 时仍可请求。
+GITHUB_RELEASES_API = "https://api.github.com/repos/rwxpc/DiskCleaner/releases/latest"
+GITHUB_RELEASES_PAGE = "https://github.com/rwxpc/DiskCleaner/releases/latest"
+UPDATE_TIMEOUT = 10
 
 # ---------- 配色 ----------
 # 主题「精密仪器」：深墨蓝控制台侧栏 + 冷白数据区（自 v1.2.0 沿用至今）。
@@ -383,8 +396,10 @@ class Sidebar(tk.Frame):
         disk_wrap = tk.Frame(self, bg=C["sidebar"])
         disk_wrap.pack(fill="x", padx=12)
 
+        # v1.13.0：底部新增「检查更新」行，磁盘滚动区相应收窄 26px，
+        # 让固定的 1040×580 主窗口容纳新行而不改变其它纵向间距。
         canvas = tk.Canvas(disk_wrap, bg=C["sidebar"], highlightthickness=0,
-                           width=148, height=150)
+                           width=148, height=124)
         vbar = ttk.Scrollbar(disk_wrap, orient="vertical", command=canvas.yview)
         disk_holder = tk.Frame(canvas, bg=C["sidebar"])
 
@@ -448,6 +463,18 @@ class Sidebar(tk.Frame):
                  font=F["admin"]).pack(anchor="w", pady=(4, 1))
         tk.Label(bottom, text=f"DiskCleaner {VERSION}", bg=C["sidebar"], fg=C["sidebar_mute"],
                  font=F["small"]).pack(anchor="w", pady=(3, 0))
+        # v1.13.0：版本号下方的检查更新入口；点击打开关于窗口并自动检查。
+        upd = tk.Frame(bottom, bg=C["sidebar"])
+        upd.pack(fill="x", pady=(3, 0))
+        tk.Label(upd, text="检查更新", bg=C["sidebar"], fg=C["sidebar_sub"],
+                 font=F["small"]).pack(side="left")
+        self.check_update_btn = tk.Button(
+            upd, text="检查更新", command=on_about or (lambda: None),
+            bg=C["sidebar_hover"], fg=C["sidebar_text"], font=F["small"],
+            activebackground=C["sidebar_active"], activeforeground=C["white"],
+            relief="flat", bd=0, highlightbackground=C["sidebar_line"],
+            highlightthickness=1, padx=8, pady=1, cursor="hand2")
+        self.check_update_btn.pack(side="right")
 
     def _fit_brand(self, event=None):
         """按侧栏真实可用宽度缩字；Tk 在高 DPI 下仍会放大负像素字号。"""
@@ -486,6 +513,147 @@ class Sidebar(tk.Frame):
                 pb["value"] = pct
                 total.configure(text=f"可用 {free:.1f} GB  ·  共 {cap:.0f} GB")
         self._sync_disk_region()
+
+
+class AboutDialog:
+    """关于窗口：打开即检查 GitHub 最新 Release，按钮按检查结果切换行为。
+
+    工作线程只负责请求并把一个结果放进有界队列；主线程用 after(100) 轮询，
+    不在子线程里调用 Tk，也不全量排空队列。系统默认浏览器负责打开链接，
+    无需内嵌网页或新版 JavaScript，兼容旧 Chromium 环境。
+    """
+
+    def __init__(self, root):
+        self.root = root
+        self.top = tk.Toplevel(root)
+        self.top.title(f"关于 {APP_NAME}")
+        self.top.configure(bg=C["card"])
+        self.top.resizable(False, False)
+        self.top.transient(root)
+        w, h = 360, 210
+        x = root.winfo_rootx() + max(0, (root.winfo_width() - w) // 2)
+        y = root.winfo_rooty() + max(0, (root.winfo_height() - h) // 2)
+        self.top.geometry(f"{w}x{h}+{x}+{y}")
+        self.top.protocol("WM_DELETE_WINDOW", self._close)
+        self.top.bind("<Escape>", lambda _e: self._close())
+
+        self.result_q = queue.Queue(maxsize=1)
+        self.state = "checking"
+        self.target_url = GITHUB_RELEASES_PAGE
+        self._check_id = 0
+
+        body = tk.Frame(self.top, bg=C["card"], padx=24, pady=18)
+        body.pack(fill="both", expand=True)
+        tk.Label(body, text=APP_NAME, bg=C["card"], fg=C["text"],
+                 font=F["title"]).pack(pady=(0, 2))
+        tk.Label(body, text=f"当前版本 v{VERSION}", bg=C["card"],
+                 fg=C["text_sub"], font=F["body"]).pack()
+        tk.Label(body, text="开发者：任我行电脑工作室　微信号：RWXPC8",
+                 bg=C["card"], fg=C["text_mute"], font=F["small"]).pack(pady=(2, 12))
+        self.status = tk.Label(body, text="正在检查更新…", bg=C["card"],
+                               fg=C["text_sub"], font=F["body"],
+                               wraplength=300, justify="center")
+        self.status.pack(fill="x", pady=(0, 12))
+        self.action_btn = flat_btn(body, "检查更新", self._on_action,
+                                   width=24, pady=5)
+        self.action_btn.pack()
+        self._start_check()
+
+    @staticmethod
+    def _normalize_version(tag):
+        """GitHub tag 常见 v1.13.0，本地 VERSION 无 v 前缀。"""
+        s = str(tag or "").strip()
+        if s[:1].lower() == "v":
+            s = s[1:].strip()
+        return s
+
+    @staticmethod
+    def _download_url(data):
+        """优先精确匹配 DiskCleaner.exe，其次任意 exe，均无则回退发布页。"""
+        assets = data.get("assets") or []
+        exe_assets = [a for a in assets
+                      if str(a.get("name", "")).lower().endswith(".exe")]
+        exact = [a for a in exe_assets
+                 if str(a.get("name", "")).lower() == "diskcleaner.exe"]
+        chosen = exact[0] if exact else (exe_assets[0] if exe_assets else None)
+        return (((chosen or {}).get("browser_download_url")
+                 or data.get("html_url") or GITHUB_RELEASES_PAGE))
+
+    def _start_check(self):
+        self._check_id += 1
+        check_id = self._check_id
+        self.state = "checking"
+        self.target_url = GITHUB_RELEASES_PAGE
+        try:
+            self.result_q.get_nowait()
+        except queue.Empty:
+            pass
+        self.action_btn.configure(text="检查更新", state="disabled")
+        self.status.configure(text="正在检查更新…", fg=C["text_sub"])
+        threading.Thread(target=self._request, args=(check_id,), daemon=True).start()
+        self.top.after(100, self._poll_result)
+
+    def _request(self, check_id):
+        try:
+            req = urllib.request.Request(
+                GITHUB_RELEASES_API,
+                headers={"Accept": "application/vnd.github+json",
+                         "User-Agent": "DiskCleaner-UpdateCheck"})
+            ctx = ssl._create_unverified_context()
+            with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT, context=ctx) as resp:
+                data = json.loads(resp.read().decode("utf-8", "replace"))
+            tag = data.get("tag_name", "")
+            same = self._normalize_version(tag) == self._normalize_version(VERSION)
+            outcome = ("same" if same else "new", tag, self._download_url(data))
+        except Exception as exc:
+            outcome = ("error", str(exc)[:120], GITHUB_RELEASES_PAGE)
+        try:
+            self.result_q.put_nowait((check_id,) + outcome)
+        except queue.Full:
+            try:
+                self.result_q.get_nowait()
+                self.result_q.put_nowait((check_id,) + outcome)
+            except (queue.Empty, queue.Full):
+                pass
+
+    def _poll_result(self):
+        if not self.top.winfo_exists():
+            return
+        try:
+            check_id, state, detail, url = self.result_q.get_nowait()
+        except queue.Empty:
+            self.top.after(100, self._poll_result)
+            return
+        if check_id != self._check_id:
+            self.top.after(100, self._poll_result)
+            return
+        self.state = state
+        self.target_url = url or GITHUB_RELEASES_PAGE
+        if state == "same":
+            self.status.configure(text=f"最新版本 v{detail} · 已是最新版", fg=C["success"])
+            self.action_btn.configure(text="已是最新版", state="normal")
+        elif state == "new":
+            self.status.configure(text=f"发现新版本 v{detail}（当前 v{VERSION}）", fg=C["primary"])
+            self.action_btn.configure(text="有新版本", state="normal")
+        else:
+            self.status.configure(text=f"检查更新失败：{detail}", fg=C["warning"])
+            self.action_btn.configure(text="检查更新失败，点击重试", state="normal")
+
+    def _on_action(self):
+        if self.state == "same":
+            self._close()
+        elif self.state == "new":
+            try:
+                webbrowser.open(self.target_url)
+            except Exception:
+                self.status.configure(text=f"无法打开浏览器，请访问 {GITHUB_RELEASES_PAGE}",
+                                      fg=C["warning"])
+        elif self.state == "error":
+            self._start_check()
+
+    def _close(self):
+        self.state = "closed"
+        self.top.destroy()
 
 
 class StatCard(tk.Frame):

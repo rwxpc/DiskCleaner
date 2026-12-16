@@ -20,12 +20,10 @@ import wechat
 import wps
 import disktools
 from ui import (
-    C, F, VERSION, NAV_ICONS, setup_styles, flat_btn, outline_btn, ghost_btn, card_frame,
-    RoundButton, risk_pill, Sidebar, StatCard, SweepCanvas, MagnifierCanvas,
-    STAT_CARD_W, fit_stat_font,
+    C, F, APP_NAME, VERSION, NAV_ICONS, setup_styles, flat_btn, outline_btn, ghost_btn,
+    card_frame, RoundButton, risk_pill, Sidebar, StatCard, SweepCanvas,
+    MagnifierCanvas, AboutDialog, STAT_CARD_W, fit_stat_font,
 )
-
-APP_NAME = "DiskCleaner"
 # v1.12.10：清理进度节流间隔（秒）。工作线程最多每 0.12s 生成一帧累计快照，
 # 主线程每次 _poll 只消费 1 帧，CPU 与内存占用不随清理文件数增长。
 CLEAN_EMIT_INTERVAL = 0.12
@@ -543,13 +541,15 @@ class App:
         self.current = "checkup"
         self.log_lines: list[str] = []
         self._cleaning = False  # 防止重复点击「清理选中项」开出多个删除任务
+        self._about = None  # v1.13.0：关于/检查更新窗口单例
 
         shell = tk.Frame(root, bg=C["bg"])
         shell.pack(fill="both", expand=True)
         logo = resource_path("logo_small.png")
         self.sidebar = Sidebar(shell, NAV, self.navigate, COPYRIGHT,
                                drives=get_fixed_drives(),
-                               logo_path=logo if os.path.exists(logo) else None)
+                               logo_path=logo if os.path.exists(logo) else None,
+                               on_about=self._open_about)
         self.sidebar.pack(side="left", fill="y")
 
         self.content = tk.Frame(shell, bg=C["page_bg"])
@@ -1045,6 +1045,13 @@ class App:
         self.log("安全机制：默认送入系统回收站（可还原）")
 
     # ---------- 导航 ----------
+    def _open_about(self):
+        """侧栏「检查更新」入口：复用已打开的关于窗口，避免重复弹窗。"""
+        if self._about is not None and self._about.top.winfo_exists():
+            self._about.top.lift()
+            return
+        self._about = AboutDialog(self.root)
+
     def navigate(self, key):
         self.current = key
         self.sidebar.set_active(key)
