@@ -8,14 +8,17 @@ import math
 import queue
 import ssl
 import threading
+import time
 import urllib.request
 import webbrowser
 
 APP_NAME = "DiskCleaner"
-VERSION = "1.13.0"  # 版本号单一来源，app.py 与侧栏共用
+VERSION = "1.13.1"  # 版本号单一来源，app.py 与侧栏共用
 
 # v1.13.0：关于窗口的更新检查。urllib + 系统默认浏览器不依赖嵌入式网页或
 # 新版 JavaScript，旧 Chromium 内核环境也能打开下载页；代理拦截 TLS 时仍可请求。
+# v1.13.1：请求附带时间戳参数与 no-cache 头，绕开本机代理对 /releases/latest
+# 的旧响应缓存（刚发布新版仍可能读到上一个 Release）。
 GITHUB_RELEASES_API = "https://api.github.com/repos/rwxpc/DiskCleaner/releases/latest"
 GITHUB_RELEASES_PAGE = "https://github.com/rwxpc/DiskCleaner/releases/latest"
 UPDATE_TIMEOUT = 10
@@ -567,6 +570,12 @@ class AboutDialog:
             s = s[1:].strip()
         return s
 
+    @classmethod
+    def _display_version(cls, tag):
+        """状态栏统一显示单个 v 前缀，避免把 v1.13.0 拼成 vv1.13.0。"""
+        s = cls._normalize_version(tag)
+        return "v" + s if s else str(tag or "未知")
+
     @staticmethod
     def _download_url(data):
         """优先精确匹配 DiskCleaner.exe，其次任意 exe，均无则回退发布页。"""
@@ -595,10 +604,14 @@ class AboutDialog:
 
     def _request(self, check_id):
         try:
+            # 本机代理会缓存 api.github.com 响应；带时间参数 + no-cache 头，
+            # 否则刚发布的新版本仍可能读到上一版 Release。
+            url = f"{GITHUB_RELEASES_API}?t={int(time.time() * 1000)}"
             req = urllib.request.Request(
-                GITHUB_RELEASES_API,
+                url,
                 headers={"Accept": "application/vnd.github+json",
-                         "User-Agent": "DiskCleaner-UpdateCheck"})
+                         "User-Agent": "DiskCleaner-UpdateCheck",
+                         "Cache-Control": "no-cache", "Pragma": "no-cache"})
             ctx = ssl._create_unverified_context()
             with urllib.request.urlopen(req, timeout=UPDATE_TIMEOUT, context=ctx) as resp:
                 data = json.loads(resp.read().decode("utf-8", "replace"))
@@ -630,10 +643,12 @@ class AboutDialog:
         self.state = state
         self.target_url = url or GITHUB_RELEASES_PAGE
         if state == "same":
-            self.status.configure(text=f"最新版本 v{detail} · 已是最新版", fg=C["success"])
+            self.status.configure(text=f"最新版本 {self._display_version(detail)} · 已是最新版",
+                                  fg=C["success"])
             self.action_btn.configure(text="已是最新版", state="normal")
         elif state == "new":
-            self.status.configure(text=f"发现新版本 v{detail}（当前 v{VERSION}）", fg=C["primary"])
+            self.status.configure(text=f"发现新版本 {self._display_version(detail)}"
+                                       f"（当前 v{VERSION}）", fg=C["primary"])
             self.action_btn.configure(text="有新版本", state="normal")
         else:
             self.status.configure(text=f"检查更新失败：{detail}", fg=C["warning"])
